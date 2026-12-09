@@ -339,3 +339,74 @@ describe('tasks and abilities', () => {
 });
 
 });
+
+describe('artifacts', () => {
+  const memTools = () => ({ save: vi.fn(() => ''), update: vi.fn(() => ''), forget: vi.fn(() => '') });
+  const artTools = () => ({
+    create: vi.fn(async () => 'Created “Tracker” (id a1).'),
+    update: vi.fn(async () => 'Updated.'),
+    edit: vi.fn(async () => 'Edited.'),
+    read: vi.fn(async () => '<p>x</p>'),
+    list: vi.fn(async () => 'a1: Tracker'),
+  });
+  const ev = (event: unknown) => ({ type: 'stream_event', parent_tool_use_id: null, session_id: 'S1', event });
+  const json = (index: number, partial_json: string) => ev({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json } });
+
+  it('chat turns get artifact tools that reach the turn’s handlers', async () => {
+    sdk.script.push([delta('ok'), { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: 'S1' }]);
+    const a = artTools();
+    await bridge.runTurn(req({ memory: { entries: [], tools: memTools() }, artifacts: a }), () => {});
+    const o = sdk.lastOptions!;
+    expect(o.allowedTools).toEqual(expect.arrayContaining(['mcp__artifacts__create_artifact', 'mcp__artifacts__update_artifact', 'mcp__artifacts__edit_artifact', 'mcp__artifacts__read_artifact', 'mcp__artifacts__list_artifacts']));
+    expect(String(o.systemPrompt)).toMatch(/maiy\.set/);
+    const server = (o.mcpServers as Record<string, { tools: { name: string; handler: (a: unknown) => Promise<{ content: { text: string }[] }> }[] }>).artifacts;
+    const r = await server.tools.find((x) => x.name === 'create_artifact')!.handler({ title: 'Tracker', html: '<p>x</p>' });
+    expect(a.create).toHaveBeenCalledWith('Tracker', '<p>x</p>');
+    expect(r.content[0].text).toMatch(/a1/);
+    await server.tools.find((x) => x.name === 'edit_artifact')!.handler({ id: 'a1', old_text: 'x', new_text: 'y' });
+    expect(a.edit).toHaveBeenCalledWith('a1', 'x', 'y');
+    await bridge.shutdown();
+  });
+
+  it('streams the html of an artifact while it is being written', async () => {
+    sdk.script.push([
+      ev({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }),
+      delta('Building it.'),
+      ev({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tu1', name: 'mcp__artifacts__create_artifact', input: {} } }),
+      json(1, '{"title":"Trac'),
+      json(1, 'ker","html":"<h1>Hel'),
+      { __delay: 150 },
+      json(1, 'lo</h1>"}'),
+      ev({ type: 'content_block_stop', index: 1 }),
+      { type: 'result', subtype: 'success', is_error: false, result: 'Building it.', session_id: 'S1' },
+    ]);
+    const events: { type: string; html?: string; title?: string; toolId?: string; name?: string }[] = [];
+    await bridge.runTurn(req({ memory: { entries: [], tools: memTools() }, artifacts: artTools() }), (e) => events.push(e as never));
+    const arts = events.filter((e) => e.type === 'artifact');
+    expect(arts.length).toBeGreaterThanOrEqual(2);
+    expect(arts[0]).toMatchObject({ toolId: 'tu1', name: 'create', title: 'Tracker', html: '<h1>Hel' });
+    expect(arts.at(-1)).toMatchObject({ toolId: 'tu1', html: '<h1>Hello</h1>', done: true });
+    await bridge.shutdown();
+  });
+
+  it('an update streams with the artifact’s id', async () => {
+    sdk.script.push([
+      ev({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu2', name: 'mcp__artifacts__update_artifact', input: {} } }),
+      json(0, '{"id":"a1","html":"<p>new</p>"}'),
+      ev({ type: 'content_block_stop', index: 0 }),
+      { type: 'result', subtype: 'success', is_error: false, result: '', session_id: 'S1' },
+    ]);
+    const events: Record<string, unknown>[] = [];
+    await bridge.runTurn(req({ memory: { entries: [], tools: memTools() }, artifacts: artTools() }), (e) => events.push(e as never));
+    expect(events.filter((e) => e.type === 'artifact').at(-1)).toMatchObject({ name: 'update', id: 'a1', html: '<p>new</p>', done: true });
+    await bridge.shutdown();
+  });
+
+  it('incognito and web-only background tasks get no artifact tools', async () => {
+    sdk.script.push([{ type: 'result', subtype: 'success', is_error: false, result: 'x', session_id: 'S1' }]);
+    await bridge.runTurn(req({ ephemeral: true }), () => {});
+    expect(sdk.lastOptions!.allowedTools).not.toEqual(expect.arrayContaining(['mcp__artifacts__create_artifact']));
+    await bridge.shutdown();
+  });
+});
+

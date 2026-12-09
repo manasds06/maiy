@@ -18,12 +18,24 @@ import { BASE_SYSTEM_PROMPT, TASK_MAX_STEPS, abilitiesPrompt, agentPrompt } from
 import { abilityOptions } from './abilities.ts';
 import { MEMORY_CATEGORIES, type Agent, type Memory, type MemoryCategory, type ToolUse } from './db.ts';
 import { MEMORY_GUIDE, memoryDelta, renderMemoryBlock, snapshot } from './memory.ts';
+import { partialString } from './partial-json.ts';
 
 // ---------- Public interface (mocked in tests) ----------
 
 export type TurnEvent =
   | { type: 'text'; delta: string }
-  | { type: 'tool'; status: 'start' | 'end'; tool: ToolUse };
+  | { type: 'tool'; status: 'start' | 'end'; tool: ToolUse }
+  /** An artifact being written: the html so far (throttled), then once more with done when the input is complete. */
+  | { type: 'artifact'; toolId: string; name: 'create' | 'update'; id?: string; title?: string; html: string; done?: boolean };
+
+/** What the artifact tools do for one turn; each returns the text the agent sees. */
+export interface ArtifactTools {
+  create(title: string, html: string): Promise<string>;
+  update(id: string, html: string, title?: string): Promise<string>;
+  edit(id: string, oldText: string, newText: string): Promise<string>;
+  read(id: string): Promise<string>;
+  list(): Promise<string>;
+}
 
 /** What the memory tools do for one turn; each returns the text the agent sees. */
 export interface MemoryTools {
@@ -56,6 +68,8 @@ export interface TurnRequest {
   ephemeral?: boolean;
   /** Reminders, schedules, background tasks and the journal. Only with memory (never incognito). */
   tasks?: TaskTools;
+  /** Live artifacts. Only with memory (never incognito). */
+  artifacts?: ArtifactTools;
 }
 
 /** A one-shot run: a background task, or (with `bare`) a quick job such as a brief. */
@@ -184,6 +198,7 @@ class Inbox implements AsyncIterable<SDKUserMessage> {
 interface ToolCtx {
   tools?: MemoryTools;
   tasks?: TaskTools;
+  artifacts?: ArtifactTools;
 }
 
 export const MEMORY_TOOL_NAMES = ['mcp__memory__save_memory', 'mcp__memory__update_memory', 'mcp__memory__forget_memory'];
@@ -272,6 +287,60 @@ function tasksServer(ctx: ToolCtx) {
   });
 }
 
+export const ARTIFACT_TOOL_NAMES = [
+  'mcp__artifacts__create_artifact',
+  'mcp__artifacts__update_artifact',
+  'mcp__artifacts__edit_artifact',
+  'mcp__artifacts__read_artifact',
+  'mcp__artifacts__list_artifacts',
+];
+
+const ARTIFACTS_GUIDE = [
+  'When the user wants something they can use or look at, not just read (a tracker, chart, calculator, flashcards, a planner, a small game), build an artifact with create_artifact. It opens in a panel next to the chat and is saved in their library.',
+  'An artifact is one complete HTML document with inline CSS and JavaScript. It runs in a sandbox with no network: external scripts, fonts, images and fetch are blocked, so draw with HTML, CSS, SVG or canvas. Make it look good and work on a narrow panel.',
+  'To keep data between uses (ticks, scores, entries), use the built-in `maiy` object: `await maiy.get(key)`, `await maiy.set(key, value)` (any JSON value), `await maiy.remove(key)`, `await maiy.all()`. localStorage and cookies don’t work there.',
+  'To change an artifact, use edit_artifact for small changes (old_text must appear exactly once) or update_artifact to rewrite it. When the user’s message says an artifact is open, “it” means that one. Never paste the HTML into the chat; say in a sentence or two what you made.',
+].join(' ');
+
+/** In-process artifact tools. `ctx.artifacts` is pointed at the current turn's handlers. */
+function artifactsServer(ctx: ToolCtx) {
+  const reply = (text: string) => ({ content: [{ type: 'text' as const, text }] });
+  const use = async (f: (t: ArtifactTools) => Promise<string>) => {
+    if (!ctx.artifacts) return reply('Artifacts are not available right now.');
+    try {
+      return reply(await f(ctx.artifacts));
+    } catch (e) {
+      return reply(`That didn’t work: ${(e as Error).message}`);
+    }
+  };
+  const title = z.string().min(1).max(120).describe('Short name, like "Study tracker"');
+  const html = z.string().min(1).describe('The whole HTML document');
+  return createSdkMcpServer({
+    name: 'artifacts',
+    version: '1.0.0',
+    tools: [
+      tool('create_artifact', 'Create a new artifact and open it next to the chat.', { title, html }, async (a) => use((t) => t.create(a.title, a.html))),
+      tool('update_artifact', 'Rewrite an artifact (by id) with a whole new HTML document.', { id: z.string(), html, title: title.optional() }, async (a) =>
+        use((t) => t.update(a.id, a.html, a.title)),
+      ),
+      tool(
+        'edit_artifact',
+        'Change one exact piece of an artifact’s HTML. old_text must appear exactly once.',
+        { id: z.string(), old_text: z.string().min(1), new_text: z.string() },
+        async (a) => use((t) => t.edit(a.id, a.old_text, a.new_text)),
+      ),
+      tool('read_artifact', 'Read an artifact’s current HTML.', { id: z.string() }, async (a) => use((t) => t.read(a.id))),
+      tool('list_artifacts', 'List the saved artifacts with their ids.', {}, async () => use((t) => t.list())),
+    ],
+  });
+}
+
+const STREAMED_ARTIFACT: Record<string, 'create' | 'update'> = {
+  mcp__artifacts__create_artifact: 'create',
+  mcp__artifacts__update_artifact: 'update',
+};
+const ARTIFACT_THROTTLE_MS = 120;
+
 /** "Wednesday, December 9, 2026, 14:05" in local time. */
 export function nowLine(d = new Date()): string {
   const date = d.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
@@ -282,7 +351,7 @@ export function nowLine(d = new Date()): string {
 function agentSystemPrompt(agent: Agent, workspace: string, memory?: Memory[]) {
   const parts = [agentPrompt(agent), abilitiesPrompt(agent.allowedTools, workspace)];
   if (memory) {
-    parts.push(TASKS_GUIDE, MEMORY_GUIDE);
+    parts.push(TASKS_GUIDE, ARTIFACTS_GUIDE, MEMORY_GUIDE);
     const block = renderMemoryBlock(memory);
     if (block) parts.push(block);
   }
@@ -356,13 +425,13 @@ export class SdkBridge implements AgentBridge {
     const ab = abilityOptions(agent.allowedTools, this.workspace);
     return {
       ...ab,
-      allowedTools: ctx ? [...ab.allowedTools!, ...MEMORY_TOOL_NAMES, ...TASK_TOOL_NAMES] : ab.allowedTools,
+      allowedTools: ctx ? [...ab.allowedTools!, ...MEMORY_TOOL_NAMES, ...TASK_TOOL_NAMES, ...ARTIFACT_TOOL_NAMES] : ab.allowedTools,
       permissionMode: 'dontAsk',
       settingSources: [],
       strictMcpConfig: true,
       includePartialMessages: true,
       env: cleanEnv(),
-      ...(ctx ? { mcpServers: { memory: memoryServer(ctx), tasks: tasksServer(ctx) } } : {}),
+      ...(ctx ? { mcpServers: { memory: memoryServer(ctx), tasks: tasksServer(ctx), artifacts: artifactsServer(ctx) } } : {}),
       ...(ephemeral ? { persistSession: false } : {}),
     };
   }
@@ -538,6 +607,7 @@ export class SdkBridge implements AgentBridge {
     let prompt = req.prompt;
     l.ctx.tools = req.memory?.tools;
     l.ctx.tasks = req.tasks;
+    l.ctx.artifacts = req.artifacts;
     if (req.memory) {
       const note = memoryDelta(l.seen, req.memory.entries);
       l.seen = snapshot(req.memory.entries);
@@ -552,6 +622,16 @@ export class SdkBridge implements AgentBridge {
     let errorText: string | undefined;
     let sessionId = l.sessionId;
     const tools = new Map<string, ToolUse>();
+    // Artifact tool inputs as they stream, by content block index.
+    const drafts = new Map<number, { toolId: string; name: 'create' | 'update'; json: string; sentAt: number }>();
+    const emitDraft = (d: { toolId: string; name: 'create' | 'update'; json: string; sentAt: number }, done: boolean) => {
+      const html = partialString(d.json, 'html');
+      if (html === undefined) return;
+      d.sentAt = Date.now();
+      const id = partialString(d.json, 'id');
+      const title = partialString(d.json, 'title');
+      onEvent({ type: 'artifact', toolId: d.toolId, name: d.name, html, ...(id ? { id } : {}), ...(title ? { title } : {}), ...(done ? { done } : {}) });
+    };
     const emitText = (delta: string) => {
       if (!delta) return;
       if (firstTokenMs === undefined) firstTokenMs = Date.now() - t0;
@@ -578,9 +658,23 @@ export class SdkBridge implements AgentBridge {
               const t = { id: b.id, name: b.name };
               tools.set(b.id, t);
               onEvent({ type: 'tool', status: 'start', tool: t });
+              const kind = STREAMED_ARTIFACT[b.name];
+              if (kind) drafts.set(ev.index, { toolId: b.id, name: kind, json: '', sentAt: 0 });
             }
           } else if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
             emitText(ev.delta.text);
+          } else if (ev.type === 'content_block_delta' && ev.delta.type === 'input_json_delta') {
+            const d = drafts.get(ev.index);
+            if (d) {
+              d.json += ev.delta.partial_json;
+              if (Date.now() - d.sentAt >= ARTIFACT_THROTTLE_MS) emitDraft(d, false);
+            }
+          } else if (ev.type === 'content_block_stop') {
+            const d = drafts.get(ev.index);
+            if (d) {
+              emitDraft(d, true);
+              drafts.delete(ev.index);
+            }
           }
         } else if (m.type === 'assistant') {
           if (m.error) {
