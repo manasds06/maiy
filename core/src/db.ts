@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { migrateTasks } from './db-tasks.ts';
+import { migrateArtifacts } from './db-artifacts.ts';
 import { ALL_ABILITIES, DEFAULT_MODEL, type Effort } from './config.ts';
 
 export interface Agent {
@@ -44,6 +45,13 @@ export interface Message {
   createdAt: number;
   /** Memory changes this reply made (shown as notes with Undo). */
   memory: MemoryNote[];
+  /** Artifacts this reply made or changed (shown as cards that open them). */
+  artifacts: ArtifactCard[];
+}
+
+export interface ArtifactCard {
+  id: string;
+  title: string;
 }
 
 export const MEMORY_CATEGORIES = ['preference', 'person', 'project', 'deadline', 'fact'] as const;
@@ -128,6 +136,7 @@ const toMessage = (r: Row): Message => ({
   role: r.role as Message['role'],
   content: r.content as string,
   tools: JSON.parse((r.tools as string) || '[]'),
+  artifacts: JSON.parse((r.artifacts as string) || '[]'),
   error: (r.error as string | null) ?? null,
   createdAt: Number(r.created_at),
   memory: [],
@@ -271,6 +280,7 @@ export class Store {
       // General gets the new abilities (files and commands in the workspace).
       this.db.prepare("UPDATE agents SET allowed_tools = ? WHERE id = 'general'").run(JSON.stringify(ALL_ABILITIES));
     }
+    if (startVersion < 4) migrateArtifacts(this.db);
     this.db.exec('CREATE TABLE IF NOT EXISTS memory_deleted (content TEXT NOT NULL, created_at INTEGER NOT NULL)');
     const now = Date.now();
     this.db
@@ -536,11 +546,13 @@ export class Store {
     return r ? { ...toNote(r), messageId: (r.message_id as string | null) ?? null } : undefined;
   }
 
-  addMessage(m: Omit<Message, 'id' | 'createdAt' | 'tools' | 'error' | 'memory'> & Partial<Pick<Message, 'tools' | 'error'>>): Message {
-    const msg: Message = { id: randomUUID(), createdAt: Date.now(), tools: [], error: null, memory: [], ...m };
+  addMessage(
+    m: Omit<Message, 'id' | 'createdAt' | 'tools' | 'error' | 'memory' | 'artifacts'> & Partial<Pick<Message, 'tools' | 'error' | 'artifacts'>>,
+  ): Message {
+    const msg: Message = { id: randomUUID(), createdAt: Date.now(), tools: [], error: null, memory: [], artifacts: [], ...m };
     this.db
-      .prepare('INSERT INTO messages (id, conversation_id, role, content, tools, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(msg.id, msg.conversationId, msg.role, msg.content, JSON.stringify(msg.tools), msg.error, msg.createdAt);
+      .prepare('INSERT INTO messages (id, conversation_id, role, content, tools, error, created_at, artifacts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(msg.id, msg.conversationId, msg.role, msg.content, JSON.stringify(msg.tools), msg.error, msg.createdAt, JSON.stringify(msg.artifacts));
     this.touchConversation(msg.conversationId);
     return msg;
   }

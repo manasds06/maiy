@@ -294,8 +294,9 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs, not
       error: null,
       createdAt: Date.now(),
       memory: [],
+      artifacts: [],
       ...extra,
-    });
+    }) as Message;
     const send = openSse(res);
     send('start', { userMessage: fake('user', text) });
     try {
