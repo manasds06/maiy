@@ -1,0 +1,473 @@
+import { execFile } from 'node:child_process';
+import { mkdirSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import {
+  prewarm,
+  query,
+  type Options,
+  type Query,
+  type SDKMessage,
+  type SDKUserMessage,
+  type SpareProcess,
+} from '@anthropic-ai/claude-agent-sdk';
+import { BASE_SYSTEM_PROMPT } from './config.ts';
+import type { Agent, ToolUse } from './db.ts';
+
+// ---------- Public interface (mocked in tests) ----------
+
+export type TurnEvent =
+  | { type: 'text'; delta: string }
+  | { type: 'tool'; status: 'start' | 'end'; tool: ToolUse };
+
+export interface TurnRequest {
+  conversationId: string;
+  sessionId: string | null;
+  agent: Agent;
+  prompt: string;
+  keepWarm: boolean;
+  idleMs: number;
+}
+
+export type AgentErrorCode = 'not_signed_in' | 'usage_limit' | 'overloaded' | 'interrupted' | 'unknown';
+
+export interface TurnResult {
+  sessionId: string | null;
+  text: string;
+  tools: ToolUse[];
+  error?: { code: AgentErrorCode; message: string };
+  timing?: { firstTokenMs?: number; totalMs: number; warm: 'live' | 'spare' | 'cold' };
+}
+
+export interface AuthStatus {
+  signedIn: boolean | null;
+  method?: string;
+  email?: string;
+  subscription?: string;
+  detail?: string;
+}
+
+export interface AgentBridge {
+  runTurn(req: TurnRequest, onEvent: (e: TurnEvent) => void): Promise<TurnResult>;
+  /** Start (or keep) a process ready so the next message in this conversation starts fast. */
+  warm(req: Omit<TurnRequest, 'prompt'>): void;
+  /** Keep a parked spare process for brand-new conversations. */
+  warmSpare(agent: Agent, enabled: boolean): void;
+  interrupt(conversationId: string): Promise<boolean>;
+  forget(conversationId: string): void;
+  status(): Promise<AuthStatus>;
+  stats(): { liveSessions: number; spare: 'none' | 'starting' | 'ready' };
+  shutdown(): Promise<void>;
+}
+
+// ---------- Error mapping ----------
+
+export const ERROR_MESSAGES: Record<AgentErrorCode, string> = {
+  not_signed_in: 'Claude isn’t signed in on this Mac (or the sign-in expired). Open Terminal, run “claude auth login”, finish signing in with your Claude Pro/Max account, then try again.',
+  usage_limit: 'You’ve reached your Claude plan’s usage limit for now. It resets automatically; try again later.',
+  overloaded: 'Claude is busy right now. Wait a moment and try again.',
+  interrupted: 'Stopped.',
+  unknown: 'Something went wrong talking to Claude.',
+};
+
+export function classifyError(text: string | undefined, sdkCode?: string): AgentErrorCode {
+  const t = (text ?? '').toLowerCase();
+  if (sdkCode === 'authentication_failed' || sdkCode === 'oauth_org_not_allowed' || /auth(entication)?|log ?in|sign ?in|not logged|oauth|credential/.test(t)) {
+    return 'not_signed_in';
+  }
+  if (sdkCode === 'rate_limit' || sdkCode === 'billing_error' || /usage limit|rate limit|limit reached|hit your limit|out of (usage|credits)/.test(t)) {
+    return 'usage_limit';
+  }
+  if (sdkCode === 'overloaded' || /overloaded|529/.test(t)) return 'overloaded';
+  return 'unknown';
+}
+
+// ---------- SDK implementation ----------
+
+/** A push-based async iterable feeding user messages to a long-lived Claude process. */
+class Inbox implements AsyncIterable<SDKUserMessage> {
+  private queue: SDKUserMessage[] = [];
+  private waiter?: (r: IteratorResult<SDKUserMessage>) => void;
+  private closed = false;
+
+  push(text: string) {
+    const msg: SDKUserMessage = { type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null } as SDKUserMessage;
+    if (this.waiter) {
+      const w = this.waiter;
+      this.waiter = undefined;
+      w({ value: msg, done: false });
+    } else this.queue.push(msg);
+  }
+
+  close() {
+    this.closed = true;
+    this.waiter?.({ value: undefined, done: true });
+    this.waiter = undefined;
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<SDKUserMessage> {
+    return {
+      next: () => {
+        const v = this.queue.shift();
+        if (v) return Promise.resolve({ value: v, done: false });
+        if (this.closed) return Promise.resolve({ value: undefined, done: true });
+        return new Promise((resolve) => (this.waiter = resolve));
+      },
+    };
+  }
+}
+
+interface Live {
+  key: string;
+  q: Query;
+  inbox: Inbox;
+  it: AsyncIterator<SDKMessage>;
+  sessionId: string | null;
+  busy: boolean;
+  timer?: NodeJS.Timeout;
+  origin: 'spare' | 'cold';
+  turns: number;
+  prestarted?: boolean;
+  interrupted?: boolean;
+}
+
+function cleanEnv(): Record<string, string | undefined> {
+  const env = { ...process.env };
+  // Use the Claude Pro/Max subscription sign-in, never an API key.
+  delete env.ANTHROPIC_API_KEY;
+  delete env.ANTHROPIC_AUTH_TOKEN;
+  delete env.CLAUDE_CODE_USE_BEDROCK;
+  delete env.CLAUDE_CODE_USE_VERTEX;
+  env.CLAUDE_AGENT_SDK_CLIENT_APP = 'personal-agent/0.1.0';
+  return env;
+}
+
+const sessionKey = (a: Agent) => JSON.stringify([a.model, a.effort, a.instructions, a.allowedTools]);
+const toolsKey = (a: Agent) => JSON.stringify(a.allowedTools);
+
+function toolDetail(input: unknown): string | undefined {
+  if (!input || typeof input !== 'object') return undefined;
+  const i = input as Record<string, unknown>;
+  const v = i.query ?? i.url ?? i.prompt;
+  return typeof v === 'string' ? v.slice(0, 200) : undefined;
+}
+
+export class SdkBridge implements AgentBridge {
+  private live = new Map<string, Live>();
+  private spare?: { proc?: SpareProcess; promise: Promise<SpareProcess | undefined>; toolsKey: string };
+  private spareFailedAt = 0;
+  private authOverride?: AuthStatus;
+  private statusCache?: { at: number; value: AuthStatus };
+  private readonly workspace: string;
+
+  constructor(opts: { workspaceDir: string }) {
+    this.workspace = opts.workspaceDir;
+    mkdirSync(this.workspace, { recursive: true });
+  }
+
+  private hostOptions(agent: Agent): Options {
+    return {
+      tools: agent.allowedTools,
+      allowedTools: agent.allowedTools,
+      permissionMode: 'dontAsk',
+      settingSources: [],
+      strictMcpConfig: true,
+      includePartialMessages: true,
+      env: cleanEnv(),
+    };
+  }
+
+  // ----- spare process for new conversations -----
+
+  warmSpare(agent: Agent, enabled: boolean) {
+    if (!enabled) {
+      this.dropSpare();
+      return;
+    }
+    if (this.spare && this.spare.toolsKey !== toolsKey(agent)) this.dropSpare();
+    if (this.spare) return;
+    if (Date.now() - this.spareFailedAt < 60_000) return; // back off after a failure
+    const entry: NonNullable<SdkBridge['spare']> = { toolsKey: toolsKey(agent), promise: Promise.resolve(undefined) };
+    entry.promise = prewarm({ options: { ...this.hostOptions(agent), systemPrompt: BASE_SYSTEM_PROMPT } }).then(
+      (proc) => {
+        entry.proc = proc;
+        proc.exited.then(() => {
+          if (this.spare === entry) this.spare = undefined;
+        });
+        return proc;
+      },
+      () => {
+        this.spareFailedAt = Date.now();
+        if (this.spare === entry) this.spare = undefined;
+        return undefined;
+      },
+    );
+    this.spare = entry;
+  }
+
+  private dropSpare() {
+    const s = this.spare;
+    this.spare = undefined;
+    s?.promise.then((p) => p?.close());
+  }
+
+  private async takeSpare(agent: Agent): Promise<SpareProcess | undefined> {
+    const s = this.spare;
+    if (!s || s.toolsKey !== toolsKey(agent)) return undefined;
+    this.spare = undefined;
+    // Only wait for a spare that is nearly ready; otherwise a cold start is as fast.
+    const proc = await Promise.race([s.promise, new Promise<undefined>((r) => setTimeout(r, 1500, undefined))]);
+    if (!proc) s.promise.then((p) => p?.close());
+    return proc;
+  }
+
+  // ----- live sessions -----
+
+  private startCold(req: Omit<TurnRequest, 'prompt'>): Live {
+    const inbox = new Inbox();
+    const { agent } = req;
+    const q = query({
+      prompt: inbox,
+      options: {
+        ...this.hostOptions(agent),
+        cwd: this.workspace,
+        model: agent.model,
+        effort: agent.effort,
+        systemPrompt: `${BASE_SYSTEM_PROMPT}\n\n${agent.instructions}`,
+        ...(req.sessionId ? { resume: req.sessionId } : {}),
+      },
+    });
+    return { key: sessionKey(agent), q, inbox, it: q[Symbol.asyncIterator](), sessionId: req.sessionId, busy: false, origin: 'cold', turns: 0 };
+  }
+
+  private async startFromSpare(req: Omit<TurnRequest, 'prompt'>): Promise<Live | undefined> {
+    if (req.sessionId) return undefined; // a claim cannot resume an old session
+    const proc = await this.takeSpare(req.agent);
+    if (!proc) return undefined;
+    const inbox = new Inbox();
+    try {
+      const q = proc.claim({
+        prompt: inbox,
+        options: {
+          cwd: this.workspace,
+          model: req.agent.model,
+          settings: { effortLevel: req.agent.effort } as never,
+          appendSystemPrompt: req.agent.instructions,
+        },
+      });
+      const claimed = await proc.claimed.catch((e: Error) => (e.message.startsWith('option_not_applied') ? null : e));
+      if (claimed instanceof Error) {
+        proc.close();
+        return undefined;
+      }
+      return {
+        key: sessionKey(req.agent),
+        q,
+        inbox,
+        it: q[Symbol.asyncIterator](),
+        sessionId: claimed?.sessionId ?? null,
+        busy: false,
+        origin: 'spare',
+        turns: 0,
+      };
+    } catch {
+      proc.close();
+      return undefined;
+    }
+  }
+
+  private close(conversationId: string) {
+    const l = this.live.get(conversationId);
+    if (!l) return;
+    this.live.delete(conversationId);
+    clearTimeout(l.timer);
+    l.inbox.close();
+    l.q.close();
+  }
+
+  private armIdle(conversationId: string, l: Live, idleMs: number) {
+    clearTimeout(l.timer);
+    l.timer = setTimeout(() => this.close(conversationId), idleMs);
+    l.timer.unref();
+  }
+
+  private async getLive(req: Omit<TurnRequest, 'prompt'>): Promise<Live> {
+    const existing = this.live.get(req.conversationId);
+    if (existing && existing.key === sessionKey(req.agent)) return existing;
+    if (existing) this.close(req.conversationId); // agent settings changed: restart and resume
+    const l = (await this.startFromSpare(req)) ?? this.startCold(req);
+    this.live.set(req.conversationId, l);
+    return l;
+  }
+
+  warm(req: Omit<TurnRequest, 'prompt'>) {
+    if (!req.sessionId) return; // new conversations use the spare instead
+    const existing = this.live.get(req.conversationId);
+    if (existing) {
+      this.armIdle(req.conversationId, existing, req.idleMs);
+      return;
+    }
+    const l = this.startCold(req);
+    l.prestarted = true;
+    this.live.set(req.conversationId, l);
+    this.armIdle(req.conversationId, l, req.idleMs);
+  }
+
+  async runTurn(req: TurnRequest, onEvent: (e: TurnEvent) => void): Promise<TurnResult> {
+    const t0 = Date.now();
+    let l: Live;
+    try {
+      l = await this.getLive(req);
+    } catch (e) {
+      const code = classifyError((e as Error).message);
+      return { sessionId: req.sessionId, text: '', tools: [], error: { code, message: ERROR_MESSAGES[code] } };
+    }
+    const warmKind: 'live' | 'spare' | 'cold' = l.turns > 0 || l.prestarted ? 'live' : l.origin;
+    l.busy = true;
+    clearTimeout(l.timer);
+    l.inbox.push(req.prompt);
+
+    let text = '';
+    let firstTokenMs: number | undefined;
+    let sdkError: string | undefined;
+    let errorText: string | undefined;
+    let sessionId = l.sessionId;
+    const tools = new Map<string, ToolUse>();
+    const emitText = (delta: string) => {
+      if (!delta) return;
+      if (firstTokenMs === undefined) firstTokenMs = Date.now() - t0;
+      text += delta;
+      onEvent({ type: 'text', delta });
+    };
+
+    try {
+      for (;;) {
+        const { value: m, done } = await l.it.next();
+        if (done) {
+          errorText ??= 'The Claude process ended unexpectedly.';
+          break;
+        }
+        if ('session_id' in m && typeof m.session_id === 'string' && m.session_id) sessionId = m.session_id;
+        if (m.type === 'stream_event') {
+          if (m.parent_tool_use_id !== null) continue;
+          const ev = m.event;
+          if (ev.type === 'content_block_start') {
+            const b = ev.content_block as { type: string; id?: string; name?: string };
+            if (b.type === 'text' && text && !text.endsWith('\n\n')) emitText('\n\n');
+            if ((b.type === 'tool_use' || b.type === 'server_tool_use') && b.id && b.name) {
+              const t = { id: b.id, name: b.name };
+              tools.set(b.id, t);
+              onEvent({ type: 'tool', status: 'start', tool: t });
+            }
+          } else if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
+            emitText(ev.delta.text);
+          }
+        } else if (m.type === 'assistant') {
+          if (m.error) {
+            sdkError = m.error;
+            const c = m.message.content.find((b) => b.type === 'text') as { text?: string } | undefined;
+            errorText = c?.text;
+          }
+          if (m.parent_tool_use_id !== null) continue;
+          for (const b of m.message.content as { type: string; id?: string; name?: string; input?: unknown }[]) {
+            if ((b.type === 'tool_use' || b.type === 'server_tool_use') && b.id && b.name) {
+              const t = { id: b.id, name: b.name, detail: toolDetail(b.input) };
+              tools.set(b.id, t);
+              onEvent({ type: 'tool', status: 'start', tool: t });
+            }
+          }
+        } else if (m.type === 'user') {
+          const content = m.message.content;
+          if (Array.isArray(content)) {
+            for (const b of content as { type: string; tool_use_id?: string }[]) {
+              const t = b.type === 'tool_result' && b.tool_use_id ? tools.get(b.tool_use_id) : undefined;
+              if (t) onEvent({ type: 'tool', status: 'end', tool: t });
+            }
+          }
+        } else if (m.type === 'result') {
+          if (m.is_error) {
+            errorText ??= m.subtype === 'success' ? m.result : (m as { errors?: string[] }).errors?.join('; ');
+            sdkError ??= 'unknown';
+          } else if (!text && m.subtype === 'success' && m.result) {
+            emitText(m.result);
+          }
+          break;
+        }
+      }
+    } catch (e) {
+      errorText ??= (e as Error).message;
+      sdkError ??= 'unknown';
+    }
+
+    l.busy = false;
+    l.turns++;
+    l.sessionId = sessionId;
+    const result: TurnResult = { sessionId, text, tools: [...tools.values()], timing: { firstTokenMs, totalMs: Date.now() - t0, warm: warmKind } };
+
+    if (sdkError || (errorText && !text)) {
+      this.close(req.conversationId);
+      const code = l.interrupted ? 'interrupted' : classifyError(errorText, sdkError);
+      if (code === 'not_signed_in') this.authOverride = { signedIn: false, detail: errorText };
+      result.error = { code, message: code === 'unknown' && errorText ? `${ERROR_MESSAGES.unknown} ${errorText}` : ERROR_MESSAGES[code] };
+    } else {
+      this.authOverride = undefined;
+      this.armIdle(req.conversationId, l, req.idleMs);
+    }
+    l.interrupted = false;
+    return result;
+  }
+
+  async interrupt(conversationId: string) {
+    const l = this.live.get(conversationId);
+    if (!l?.busy) return false;
+    l.interrupted = true;
+    await l.q.interrupt().catch(() => undefined);
+    return true;
+  }
+
+  forget(conversationId: string) {
+    this.close(conversationId);
+  }
+
+  async status(): Promise<AuthStatus> {
+    if (this.authOverride) return this.authOverride;
+    if (this.statusCache && Date.now() - this.statusCache.at < 30_000) return this.statusCache.value;
+    const value = await readCliAuthStatus();
+    this.statusCache = { at: Date.now(), value };
+    return value;
+  }
+
+  stats() {
+    return {
+      liveSessions: this.live.size,
+      spare: (this.spare ? (this.spare.proc ? 'ready' : 'starting') : 'none') as 'none' | 'starting' | 'ready',
+    };
+  }
+
+  async shutdown() {
+    for (const id of [...this.live.keys()]) this.close(id);
+    this.dropSpare();
+  }
+}
+
+/** Ask Claude Code itself whether it is signed in (`claude auth status`). */
+function readCliAuthStatus(): Promise<AuthStatus> {
+  const home = homedir();
+  const PATH = [process.env.PATH, join(home, '.local/bin'), join(home, '.claude/local'), '/opt/homebrew/bin', '/usr/local/bin'].filter(Boolean).join(':');
+  return new Promise((resolve) => {
+    execFile('claude', ['auth', 'status'], { env: { ...cleanEnv(), PATH }, timeout: 10_000 }, (err, stdout) => {
+      try {
+        const j = JSON.parse(stdout);
+        resolve({
+          signedIn: Boolean(j.loggedIn),
+          method: j.authMethod,
+          email: j.email,
+          subscription: j.subscriptionType,
+          detail: j.loggedIn ? undefined : 'Run “claude auth login” in Terminal to sign in with your Claude Pro/Max account.',
+        });
+      } catch {
+        resolve({ signedIn: null, detail: err ? 'Couldn’t run “claude auth status”. Is Claude Code installed?' : 'Unknown sign-in state.' });
+      }
+    });
+  });
+}
