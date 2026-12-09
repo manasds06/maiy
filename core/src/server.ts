@@ -4,7 +4,7 @@ import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AgentBridge, ArtifactTools, MemoryTools, TurnEvent, TurnRequest } from './agent.ts';
 import { ArtifactStore } from './db-artifacts.ts';
-import { FRAME_CSP, FRAME_HTML } from './artifact-frame.ts';
+import { FRAME_HTML, frameCsp } from './artifact-frame.ts';
 import { ALL_ABILITIES, EFFORTS, MODELS, WEB_ABILITIES } from './config.ts';
 import { GENERAL_AGENT_ID, MEMORY_CATEGORIES, type Agent, type AppSettings, type ArtifactCard, type MemoryNote, type Message, type Store } from './db.ts';
 import { MemoryScheduler, type Extractor } from './memory.ts';
@@ -423,7 +423,7 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs, not
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': 'no-cache',
-        'content-security-policy': FRAME_CSP,
+        'content-security-policy': frameCsp(`http://${req.headers.host}`), // host was checked above
         'x-content-type-options': 'nosniff',
       });
       res.end(FRAME_HTML);

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AgentEditor } from './AgentEditor';
-import { api, INCOGNITO, sendMessage, type Agent, type MemoryNote, type Message, type Settings as AppSettings, type Status, type ToolUse } from './api';
+import { api, INCOGNITO, sendMessage, type Agent, type ArtifactCard, type MemoryNote, type Message, type Settings as AppSettings, type Status, type ToolUse } from './api';
+import { ArtifactPanel, ArtifactsPage, savedView, type PanelView } from './Artifacts';
 import { Markdown } from './Markdown';
 import { MemoryPage } from './MemoryPage';
 import { SettingsPage } from './Settings';
@@ -12,7 +13,7 @@ interface Draft {
   memory: MemoryNote[];
 }
 
-type View = 'chat' | 'settings' | 'memory' | 'tasks' | 'edit-agent' | 'new-agent';
+type View = 'chat' | 'settings' | 'memory' | 'tasks' | 'artifacts' | 'edit-agent' | 'new-agent';
 
 const INCOGNITO_AGENT = { id: INCOGNITO, name: 'Incognito', icon: '🕶️' };
 
@@ -32,6 +33,11 @@ const TOOL_LABEL: Record<string, [running: string, done: string, icon: string]> 
   mcp__tasks__start_task: ['Starting a task', 'Started a task', '◷'],
   mcp__tasks__read_journal: ['Reading the journal', 'Read the journal', '❏'],
   mcp__tasks__search_journal: ['Searching the journal', 'Searched the journal', '❏'],
+  mcp__artifacts__create_artifact: ['Building an artifact', 'Built an artifact', '▣'],
+  mcp__artifacts__update_artifact: ['Rewriting the artifact', 'Rewrote the artifact', '▣'],
+  mcp__artifacts__edit_artifact: ['Changing the artifact', 'Changed the artifact', '▣'],
+  mcp__artifacts__read_artifact: ['Reading the artifact', 'Read the artifact', '▣'],
+  mcp__artifacts__list_artifacts: ['Looking at your artifacts', 'Looked at your artifacts', '▣'],
 };
 
 function useTheme(theme: AppSettings['theme'] | undefined) {
@@ -76,6 +82,12 @@ export function App() {
   const [activeTasks, setActiveTasks] = useState(0);
   const [toast, setToast] = useState<{ title: string; body: string } | null>(null);
   const [asTask, setAsTask] = useState(false);
+  // The artifact beside the chat, and which one the library shows full size.
+  const [panel, setPanel] = useState<PanelView | null>(null);
+  const [artifactsRev, setArtifactsRev] = useState(0);
+  const [libraryId, setLibraryId] = useState<string | null>(null);
+  const panelRef = useRef<PanelView | null>(null);
+  panelRef.current = panel;
   const toastTimer = useRef<number | undefined>(undefined);
   const showToast = (title: string, body = '') => {
     setToast({ title, body });
@@ -124,6 +136,14 @@ export function App() {
       setMessages((m) => m.map((x) => (x.id === d.messageId ? { ...x, memory: [...(x.memory ?? []), ...d.notes.filter((n) => !x.memory?.some((y) => y.id === n.id))] } : x)));
     });
     es.addEventListener('memory', () => setMemoryRev((r) => r + 1));
+    es.addEventListener('artifacts', (ev) => {
+      const d = JSON.parse((ev as MessageEvent).data) as { deleted?: string };
+      setArtifactsRev((r) => r + 1);
+      if (d.deleted) {
+        setPanel((p) => (p?.id === d.deleted ? null : p));
+        setLibraryId((id) => (id === d.deleted ? null : id));
+      }
+    });
     // Background work: tasks changing, schedules, notices, and messages posted into a chat.
     es.addEventListener('task', () => setTasksRev((r) => r + 1));
     es.addEventListener('schedules', () => setTasksRev((r) => r + 1));
@@ -240,6 +260,7 @@ export function App() {
     stickRef.current = true;
     // The first message of an incognito chat on this page starts a new one on the server.
     const fresh = target === INCOGNITO && !messages.some((m) => !m.id.startsWith('pending-'));
+    const incognitoNow = target === INCOGNITO;
     const pending: Message = { id: `pending-${Date.now()}`, conversationId: '', role: 'user', content: text, tools: [], error: null, createdAt: Date.now() };
     setMessages((m) => [...m, pending]);
     setDraftFor(target, () => ({ text: '', tools: [], memory: [] }));
@@ -249,6 +270,15 @@ export function App() {
           setDraftFor(target, (d) => d && { ...d, text: d.text + e.data.delta });
         } else if (e.event === 'memory') {
           setDraftFor(target, (d) => d && { ...d, memory: [...d.memory, ...e.data.notes] });
+        } else if (e.event === 'artifact') {
+          // An artifact being written: show it filling in beside the chat.
+          const a = e.data;
+          setPanel((p) => {
+            const same = p && (p.toolId === a.toolId || (a.id && p.id === a.id));
+            return { toolId: a.toolId, id: a.id ?? (same ? p.id : undefined), title: a.title ?? (same ? p.title : 'New artifact'), html: a.html, live: true, versions: same ? p.versions : undefined };
+          });
+        } else if (e.event === 'artifact-saved') {
+          setPanel(savedView(e.data.artifact));
         } else if (e.event === 'tool') {
           const t = e.data.tool;
           setDraftFor(target, (d) => {
@@ -271,11 +301,17 @@ export function App() {
           if (e.data.message) appendMessages([e.data.message]);
           if (e.data.timing) console.info('[maiy] timing', e.data.timing);
         }
-      }, { fresh });
+      }, { fresh, openArtifactId: !incognitoNow && panelRef.current && !panelRef.current.live ? panelRef.current.id : undefined });
     } catch (err) {
       if (isActive()) setStreamError((err as Error).message);
     } finally {
       setDraftFor(target, () => undefined);
+      // A reply that stopped mid-artifact leaves the last saved version (or nothing) in the panel.
+      const p = panelRef.current;
+      if (p?.live) {
+        if (p.id) api.artifact(p.id).then((a) => setPanel(savedView(a))).catch(() => setPanel(null));
+        else setPanel(null);
+      }
       refreshAgents();
     }
   };
@@ -298,6 +334,12 @@ export function App() {
       setStreamError((e as Error).message);
     }
   };
+
+  const openArtifact = (card: ArtifactCard) =>
+    api
+      .artifact(card.id)
+      .then((a) => setPanel(savedView(a)))
+      .catch(() => setStreamError(`“${card.title}” was deleted.`));
 
   const openChat = (id: string) => {
     setAgentId(id);
@@ -347,6 +389,10 @@ export function App() {
             Tasks
             {activeTasks > 0 && <span className="count" aria-label={`${activeTasks} working`}>{activeTasks}</span>}
           </button>
+          <button className={`settings-link ${view === 'artifacts' ? 'active' : ''}`} onClick={() => setView('artifacts')}>
+            <span className="side-icon" aria-hidden>▣</span>
+            Artifacts
+          </button>
           <button className={`settings-link ${view === 'memory' ? 'active' : ''}`} onClick={() => setView('memory')}>
             <span className="side-icon" aria-hidden>◆</span>
             Memory
@@ -367,6 +413,8 @@ export function App() {
             <h1>Memory</h1>
           ) : view === 'tasks' ? (
             <h1>Tasks</h1>
+          ) : view === 'artifacts' ? (
+            <h1>Artifacts</h1>
           ) : view === 'new-agent' ? (
             <h1>New agent</h1>
           ) : (
@@ -395,6 +443,17 @@ export function App() {
           <MemoryPage agents={agents} rev={memoryRev} />
         ) : view === 'tasks' ? (
           <TasksPage agents={agents} rev={tasksRev} onOpenChat={openChat} />
+        ) : view === 'artifacts' ? (
+          <ArtifactsPage
+            agents={agents}
+            rev={artifactsRev}
+            openId={libraryId}
+            onOpenId={setLibraryId}
+            onOpenBeside={(a) => {
+              setPanel(savedView(a));
+              setView('chat');
+            }}
+          />
         ) : view === 'new-agent' || (view === 'edit-agent' && realAgent) ? (
           <AgentEditor
             key={view === 'new-agent' ? 'new' : realAgent!.id}
@@ -414,7 +473,8 @@ export function App() {
             onCancel={() => setView('chat')}
           />
         ) : (
-          <>
+          <div className={`chat-split ${panel && !incognito ? 'with-panel' : ''}`}>
+          <div className="chat-col">
             {incognito && <div className="incognito-banner">Incognito. This chat isn’t saved and doesn’t use memory. It disappears when you leave.</div>}
             <div className={`messages ${incognito ? 'incognito' : ''}`} ref={scrollRef} onScroll={onScroll}>
               <div className="messages-inner">
@@ -433,7 +493,7 @@ export function App() {
                 {messages.map((m, i) => (
                   <div key={m.id}>
                     {(i === 0 || dayKey(m.createdAt) !== dayKey(messages[i - 1].createdAt)) && <div className="day">{dayLabel(m.createdAt)}</div>}
-                    <MessageView m={m} onUndo={undo} />
+                    <MessageView m={m} onUndo={undo} onOpenArtifact={openArtifact} openId={panel?.id} />
                   </div>
                 ))}
                 {draft && (
@@ -493,7 +553,19 @@ export function App() {
                 <button type="submit" className="send" disabled={!input.trim()} aria-label="Send">↑</button>
               )}
             </form>
-          </>
+          </div>
+          {panel && !incognito && (
+            <ArtifactPanel
+              view={panel}
+              onClose={() => setPanel(null)}
+              onChange={setPanel}
+              onOpenLibrary={(id) => {
+                setLibraryId(id);
+                setView('artifacts');
+              }}
+            />
+          )}
+          </div>
         )}
       </main>
       {toast && (
@@ -542,7 +614,22 @@ function MemoryNotes({ notes, onUndo }: { notes?: MemoryNote[]; onUndo?: (n: Mem
   );
 }
 
-function MessageView({ m, onUndo }: { m: Message; onUndo: (n: MemoryNote) => void }) {
+function ArtifactCards({ cards, onOpen, openId }: { cards?: ArtifactCard[]; onOpen: (c: ArtifactCard) => void; openId?: string }) {
+  if (!cards?.length) return null;
+  return (
+    <div className="artifact-cards">
+      {cards.map((c) => (
+        <button key={c.id} className={`artifact-card ${c.id === openId ? 'open' : ''}`} onClick={() => onOpen(c)}>
+          <span className="artifact-mark" aria-hidden>▣</span>
+          <span className="artifact-card-title">{c.title}</span>
+          <span className="artifact-card-action">{c.id === openId ? 'Showing' : 'Open'}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function MessageView({ m, onUndo, onOpenArtifact, openId }: { m: Message; onUndo: (n: MemoryNote) => void; onOpenArtifact: (c: ArtifactCard) => void; openId?: string }) {
   if (m.role === 'user') {
     return (
       <div className="msg user">
@@ -554,6 +641,7 @@ function MessageView({ m, onUndo }: { m: Message; onUndo: (n: MemoryNote) => voi
     <div className="msg assistant">
       <ToolChips tools={m.tools} />
       {m.content && <Markdown text={m.content} />}
+      <ArtifactCards cards={m.artifacts} onOpen={onOpenArtifact} openId={openId} />
       {m.error && <div className="msg-error">{m.error}</div>}
       <MemoryNotes notes={m.memory} onUndo={onUndo} />
     </div>

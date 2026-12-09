@@ -358,7 +358,7 @@ describe('artifacts', () => {
     await bridge.runTurn(req({ memory: { entries: [], tools: memTools() }, artifacts: a }), () => {});
     const o = sdk.lastOptions!;
     expect(o.allowedTools).toEqual(expect.arrayContaining(['mcp__artifacts__create_artifact', 'mcp__artifacts__update_artifact', 'mcp__artifacts__edit_artifact', 'mcp__artifacts__read_artifact', 'mcp__artifacts__list_artifacts']));
-    expect(String(o.systemPrompt)).toMatch(/maiy\.set/);
+    expect(String(o.systemPrompt)).toMatch(/localStorage as usual[\s\S]*maiy\.set/);
     const server = (o.mcpServers as Record<string, { tools: { name: string; handler: (a: unknown) => Promise<{ content: { text: string }[] }> }[] }>).artifacts;
     const r = await server.tools.find((x) => x.name === 'create_artifact')!.handler({ title: 'Tracker', html: '<p>x</p>' });
     expect(a.create).toHaveBeenCalledWith('Tracker', '<p>x</p>');

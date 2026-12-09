@@ -9,7 +9,11 @@ export interface Message {
   error: string | null;
   createdAt: number;
   memory?: MemoryNote[];
+  artifacts?: ArtifactCard[];
 }
+export interface ArtifactCard { id: string; title: string }
+export interface ArtifactInfo { id: string; agentId: string | null; title: string; versions: number; createdAt: number; updatedAt: number }
+export interface Artifact extends ArtifactInfo { html: string }
 export type MemoryCategory = 'preference' | 'person' | 'project' | 'deadline' | 'fact';
 export interface Memory { id: string; category: MemoryCategory; content: string; agentId: string | null; createdAt: number; updatedAt: number }
 export const INCOGNITO = 'incognito';
@@ -100,6 +104,11 @@ export const api = {
   stopTask: (id: string) => req<{ stopped: boolean }>('POST', `/tasks/${id}/stop`, {}),
   cancelSchedule: (id: string) => req<void>('DELETE', `/schedules/${id}`),
   journal: () => req<JournalEntry[]>('GET', '/journal'),
+  artifacts: () => req<ArtifactInfo[]>('GET', '/artifacts'),
+  artifact: (id: string) => req<Artifact>('GET', `/artifacts/${id}`),
+  revertArtifact: (id: string) => req<Artifact>('POST', `/artifacts/${id}/revert`, {}),
+  deleteArtifact: (id: string) => req<void>('DELETE', `/artifacts/${id}`),
+  artifactData: (id: string, op: string, key?: string, value?: unknown) => req<{ value: unknown }>('POST', `/artifacts/${id}/data`, { op, key, value }),
   settings: () => req<Settings>('GET', '/settings'),
   updateSettings: (patch: Partial<Settings>) => req<Settings>('PATCH', '/settings', patch),
 };
@@ -109,15 +118,17 @@ export type StreamEvent =
   | { event: 'text'; data: { delta: string } }
   | { event: 'tool'; data: { status: 'start' | 'end'; tool: ToolUse } }
   | { event: 'memory'; data: { notes: MemoryNote[] } }
+  | { event: 'artifact'; data: { toolId: string; name: 'create' | 'update'; id?: string; title?: string; html: string; done?: boolean } }
+  | { event: 'artifact-saved'; data: { artifact: Artifact } }
   | { event: 'error'; data: { code: string; message: string } }
   | { event: 'done'; data: { message: Message | null; timing?: { firstTokenMs?: number; totalMs: number; warm: string } } };
 
 /** POST a message and read the server-sent events from the response body. */
-export async function sendMessage(agentId: string, text: string, onEvent: (e: StreamEvent) => void, opts: { fresh?: boolean } = {}) {
+export async function sendMessage(agentId: string, text: string, onEvent: (e: StreamEvent) => void, opts: { fresh?: boolean; openArtifactId?: string } = {}) {
   const r = await fetch(agentId === INCOGNITO ? '/api/incognito/messages' : `/api/agents/${agentId}/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(opts.fresh ? { text, fresh: true } : { text }),
+    body: JSON.stringify({ text, ...(opts.fresh ? { fresh: true } : {}), ...(opts.openArtifactId ? { openArtifactId: opts.openArtifactId } : {}) }),
   });
   if (!r.ok || !r.body) {
     const data = await r.json().catch(() => ({}));

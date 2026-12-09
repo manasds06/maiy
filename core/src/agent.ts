@@ -298,7 +298,7 @@ export const ARTIFACT_TOOL_NAMES = [
 const ARTIFACTS_GUIDE = [
   'When the user wants something they can use or look at, not just read (a tracker, chart, calculator, flashcards, a planner, a small game), build an artifact with create_artifact. It opens in a panel next to the chat and is saved in their library.',
   'An artifact is one complete HTML document with inline CSS and JavaScript. It runs in a sandbox with no network: external scripts, fonts, images and fetch are blocked, so draw with HTML, CSS, SVG or canvas. Make it look good and work on a narrow panel.',
-  'To keep data between uses (ticks, scores, entries), use the built-in `maiy` object: `await maiy.get(key)`, `await maiy.set(key, value)` (any JSON value), `await maiy.remove(key)`, `await maiy.all()`. localStorage and cookies don’t work there.',
+  'To keep data between uses (ticks, scores, entries), use localStorage as usual: maiy saves it for that artifact. There is also `await maiy.get(key)`, `await maiy.set(key, value)` (any JSON value), `await maiy.remove(key)` and `await maiy.all()`. Cookies don’t work.',
   'To change an artifact, use edit_artifact for small changes (old_text must appear exactly once) or update_artifact to rewrite it. When the user’s message says an artifact is open, “it” means that one. Never paste the HTML into the chat; say in a sentence or two what you made.',
 ].join(' ');
 
