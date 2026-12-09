@@ -139,6 +139,12 @@ describe('shared memory', () => {
     expect((await call('POST', `/api/memory/changes/${n.note.id}/undo`, {})).status).toBe(200);
     expect(store.getMemory(n.memory.id)).toBeUndefined();
     expect((await call('POST', '/api/memory/changes/missing/undo', {})).status).toBe(404);
+    const u = store.saveMemory({ category: 'fact', content: 'a', agentId: null }).memory;
+    const upd = store.updateMemory(u.id, 'b', { agentId: 'general' })!;
+    store.updateMemory(u.id, 'c', { record: false });
+    const stale = await call('POST', `/api/memory/changes/${upd.note!.id}/undo`, {});
+    expect(stale.status).toBe(409);
+    expect(stale.body.error).toMatch(/changed/i);
 
     expect((await call('DELETE', `/api/memory/${m.memory.id}`)).status).toBe(204);
     store.saveMemory({ category: 'fact', content: 'x', agentId: null });

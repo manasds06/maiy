@@ -415,7 +415,9 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
           return;
         }
       } else if (id === 'changes' && sub && parts[4] === 'undo' && method === 'POST') {
-        if (!store.undoChange(sub)) throw new HttpError(404, 'Not found');
+        const undone = store.undoChange(sub);
+        if (!undone) throw new HttpError(404, 'Not found');
+        if (undone === 'changed') throw new HttpError(409, 'This memory was changed since. Edit it on the Memory page instead.');
         broadcast('memory', {});
         return json(res, 200, { note: store.getNote(sub) });
       } else {

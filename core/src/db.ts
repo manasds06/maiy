@@ -476,8 +476,11 @@ export class Store {
     return Boolean(this.db.prepare('SELECT 1 FROM messages WHERE id = ?').get(id));
   }
 
-  /** Put a memory back the way it was before this change. Returns false if the change doesn't exist. */
-  undoChange(changeId: string): boolean {
+  /**
+   * Put a memory back the way it was before this change. Returns false if the change doesn't exist,
+   * and 'changed' (doing nothing) if an update was since edited again, so that edit isn't lost.
+   */
+  undoChange(changeId: string): boolean | 'changed' {
     const c = this.db.prepare('SELECT * FROM memory_changes WHERE id = ?').get(changeId) as Row | undefined;
     if (!c) return false;
     if (!c.undone) {
@@ -487,6 +490,7 @@ export class Store {
         this.db.prepare('DELETE FROM memories WHERE id = ?').run(memoryId);
       } else if (c.kind === 'updated') {
         const exists = this.getMemory(memoryId);
+        if (exists && exists.content !== c.content) return 'changed';
         if (exists) this.db.prepare('UPDATE memories SET content = ?, updated_at = ? WHERE id = ?').run(c.previous as string, now, memoryId);
         else
           this.db

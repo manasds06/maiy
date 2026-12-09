@@ -72,6 +72,15 @@ describe('memory', () => {
     expect(store.undoChange('missing')).toBe(false);
   });
 
+  it('undo does not overwrite a later edit made on the Memory page', () => {
+    const m = store.saveMemory({ category: 'deadline', content: 'Essay due Fri', agentId: null }).memory;
+    const up = store.updateMemory(m.id, 'Essay due Mon', { agentId: GENERAL_AGENT_ID })!;
+    store.updateMemory(m.id, 'Essay due Tue', { record: false });
+    expect(store.undoChange(up.note!.id)).toBe('changed');
+    expect(store.getMemory(m.id)?.content).toBe('Essay due Tue');
+    expect(store.getNote(up.note!.id)?.undone).toBe(false);
+  });
+
   it('attaches notes to a reply and shows them in pageMessages', () => {
     const t = store.threadFor(GENERAL_AGENT_ID);
     const reply = store.addMessage({ conversationId: t.id, role: 'assistant', content: 'Noted!' });
