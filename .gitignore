@@ -1,7 +1,47 @@
+# Dependencies and build output
 node_modules/
 web/dist/
-*.log
-.DS_Store
+coverage/
+*.tsbuildinfo
+
+# Secrets and credentials: never commit these
 .env
 .env.*
-coverage/
+!.env.example
+*.pem
+*.key
+*.p12
+*.p8
+*.mobileprovision
+*.cer
+credentials*.json
+secrets*.json
+token*.json
+.npmrc
+
+# Local app data (the real data lives in ~/Library/Application Support/PersonalAgent)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+data/
+workspace/
+
+# Claude Code local settings and memory
+.claude/settings.local.json
+.claude/*.local.*
+CLAUDE.local.md
+
+# Logs and OS / editor files
+*.log
+npm-debug.log*
+.DS_Store
+.vscode/
+.idea/
+
+# Future Swift app (Xcode)
+mac/**/xcuserdata/
+mac/**/DerivedData/
+mac/**/*.xcuserstate
+mac/build/
