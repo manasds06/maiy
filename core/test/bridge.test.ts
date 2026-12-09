@@ -10,15 +10,19 @@ const sdk = vi.hoisted(() => ({
   closes: 0,
   queries: 0,
   spare: undefined as undefined | (() => unknown),
+  prompts: [] as string[],
 }));
 
 vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
+  createSdkMcpServer: vi.fn((o: { name: string; tools: unknown[] }) => ({ type: 'sdk', name: o.name, tools: o.tools })),
+  tool: vi.fn((name: string, _d: string, _s: unknown, handler: unknown) => ({ name, handler })),
   prewarm: vi.fn(() => (sdk.spare ? Promise.resolve(sdk.spare()) : Promise.reject(new Error('no spare in tests')))),
   query: vi.fn(({ prompt, options }: { prompt: AsyncIterable<unknown>; options: Record<string, unknown> }) => {
     sdk.lastOptions = options;
     sdk.queries++;
     async function* run() {
-      for await (const _msg of prompt) {
+      for await (const msg of prompt) {
+        sdk.prompts.push((msg as { message: { content: string } }).message.content);
         const turn = sdk.script.shift() ?? [];
         for (const m of turn) {
           const d = (m as { __delay?: number }).__delay;
@@ -47,6 +51,7 @@ beforeEach(() => {
   sdk.closes = 0;
   sdk.queries = 0;
   sdk.spare = undefined;
+  sdk.prompts = [];
   bridge = new SdkBridge({ workspaceDir: mkdtempSync(join(tmpdir(), 'pa-ws-')), readAuth });
 });
 
@@ -183,10 +188,77 @@ describe('SdkBridge with a mocked SDK', () => {
     });
     bridge.warmSpare(agent, true);
     sdk.script.push([delta('hi'), { type: 'result', subtype: 'success', is_error: false, result: 'hi', session_id: 'S9' }]);
-    const r = await bridge.runTurn(req({ conversationId: 'c-new' }), () => {});
+    const r = await bridge.runTurn(req({ conversationId: 'c-new', memory: { entries: [], tools: { save: () => '', update: () => '', forget: () => '' } } }), () => {});
     expect(r.text).toBe('hi');
     expect(r.timing?.warm).toBe('cold');
     expect(close).toHaveBeenCalled();
     await bridge.shutdown();
+  });
+
+  describe('memory', () => {
+    const ok = (t: string) => [delta(t), { type: 'result', subtype: 'success', is_error: false, result: t, session_id: 'S1' }];
+    const m = (id: string, content: string) => ({ id, content, category: 'fact' as const, agentId: null, createdAt: 1, updatedAt: 1 });
+    const tools = () => ({ save: vi.fn(() => 'Saved.'), update: vi.fn(() => 'Updated.'), forget: vi.fn(() => 'Forgot.') });
+
+    it('puts memories in the system prompt and offers memory tools', async () => {
+      sdk.script.push(ok('hi'));
+      await bridge.runTurn(req({ memory: { entries: [m('m1', 'Has a cat called Mochi')], tools: tools() } }), () => {});
+      const o = sdk.lastOptions!;
+      expect(String(o.systemPrompt)).toContain('Has a cat called Mochi (id: m1)');
+      expect(String(o.systemPrompt)).toContain('save_memory');
+      expect(o.allowedTools).toEqual(expect.arrayContaining(['WebSearch', 'mcp__memory__save_memory', 'mcp__memory__update_memory', 'mcp__memory__forget_memory']));
+      expect((o.mcpServers as Record<string, unknown>).memory).toBeDefined();
+      expect(o.persistSession).not.toBe(false);
+      await bridge.shutdown();
+    });
+
+    it('memory tool calls reach the current turn’s handlers', async () => {
+      sdk.script.push(ok('one'), ok('two'));
+      const first = tools();
+      await bridge.runTurn(req({ memory: { entries: [], tools: first } }), () => {});
+      const server = (sdk.lastOptions!.mcpServers as Record<string, { tools: { name: string; handler: (a: unknown) => Promise<{ content: { text: string }[] }> }[] }>).memory;
+      const second = tools();
+      await bridge.runTurn(req({ sessionId: 'S1', memory: { entries: [], tools: second } }), () => {});
+      const save = server.tools.find((t) => t.name === 'save_memory')!;
+      const r = await save.handler({ category: 'person', content: 'Sister is Asha' });
+      expect(second.save).toHaveBeenCalledWith('person', 'Sister is Asha');
+      expect(first.save).not.toHaveBeenCalled();
+      expect(r.content[0].text).toBe('Saved.');
+      await server.tools.find((t) => t.name === 'forget_memory')!.handler({ id: 'm1' });
+      expect(second.forget).toHaveBeenCalledWith('m1');
+      await bridge.shutdown();
+    });
+
+    it('prefixes the next message with memory changes', async () => {
+      sdk.script.push(ok('one'), ok('two'), ok('three'));
+      await bridge.runTurn(req({ memory: { entries: [m('m1', 'Likes tea')], tools: tools() } }), () => {});
+      await bridge.runTurn(req({ sessionId: 'S1', prompt: 'next', memory: { entries: [m('m2', 'Exam on May 3'), m('m1', 'Likes tea')], tools: tools() } }), () => {});
+      await bridge.runTurn(req({ sessionId: 'S1', prompt: 'again', memory: { entries: [m('m2', 'Exam on May 3'), m('m1', 'Likes tea')], tools: tools() } }), () => {});
+      expect(sdk.prompts[0]).toBe('hi');
+      expect(sdk.prompts[1]).toMatch(/^\(Memory update[\s\S]*Exam on May 3 \(id: m2\)[\s\S]*\n\nnext$/);
+      expect(sdk.prompts[1]).not.toContain('Likes tea');
+      expect(sdk.prompts[2]).toBe('again');
+      await bridge.shutdown();
+    });
+
+    it('incognito turns get no memory and are not saved by Claude', async () => {
+      sdk.script.push(ok('hi'));
+      await bridge.runTurn(req({ conversationId: 'incognito', ephemeral: true }), () => {});
+      const o = sdk.lastOptions!;
+      expect(o.persistSession).toBe(false);
+      expect(o.mcpServers).toBeUndefined();
+      expect(o.allowedTools).toEqual(['WebSearch', 'WebFetch']);
+      expect(String(o.systemPrompt)).not.toContain('save_memory');
+      await bridge.shutdown();
+    });
+
+    it('hasLive reports a loaded process', async () => {
+      sdk.script.push(ok('hi'));
+      expect(bridge.hasLive('c1')).toBe(false);
+      await bridge.runTurn(req(), () => {});
+      expect(bridge.hasLive('c1')).toBe(true);
+      bridge.forget('c1');
+      expect(bridge.hasLive('c1')).toBe(false);
+    });
   });
 });

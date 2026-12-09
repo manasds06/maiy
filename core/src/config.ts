@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import type { Agent } from './db.ts';
 
 const home = homedir();
 
@@ -29,3 +30,11 @@ export const BASE_SYSTEM_PROMPT = [
   'You can search the web and read web pages when a question needs current or specific information; say briefly what you looked up.',
   'You cannot edit files or run commands yet.',
 ].join(' ');
+
+/** Who this agent is: its name, its job and how it talks. */
+export function agentPrompt(a: Pick<Agent, 'name' | 'instructions' | 'personality'>): string {
+  const parts = [`Your name is ${a.name}.`];
+  if (a.instructions.trim()) parts.push(`Your job: ${a.instructions.trim()}`);
+  if (a.personality.trim()) parts.push(`Your personality and how you talk: ${a.personality.trim()}`);
+  return parts.join('\n');
+}

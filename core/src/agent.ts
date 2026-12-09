@@ -2,8 +2,11 @@ import { execFile } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { z } from 'zod';
 import {
+  createSdkMcpServer,
   prewarm,
+  tool,
   query,
   type Options,
   type Query,
@@ -11,14 +14,22 @@ import {
   type SDKUserMessage,
   type SpareProcess,
 } from '@anthropic-ai/claude-agent-sdk';
-import { BASE_SYSTEM_PROMPT } from './config.ts';
-import type { Agent, ToolUse } from './db.ts';
+import { BASE_SYSTEM_PROMPT, agentPrompt } from './config.ts';
+import { MEMORY_CATEGORIES, type Agent, type Memory, type MemoryCategory, type ToolUse } from './db.ts';
+import { MEMORY_GUIDE, memoryDelta, renderMemoryBlock, snapshot } from './memory.ts';
 
 // ---------- Public interface (mocked in tests) ----------
 
 export type TurnEvent =
   | { type: 'text'; delta: string }
   | { type: 'tool'; status: 'start' | 'end'; tool: ToolUse };
+
+/** What the memory tools do for one turn; each returns the text the agent sees. */
+export interface MemoryTools {
+  save(category: MemoryCategory, content: string): string;
+  update(id: string, content: string): string;
+  forget(id: string): string;
+}
 
 export interface TurnRequest {
   conversationId: string;
@@ -27,6 +38,10 @@ export interface TurnRequest {
   prompt: string;
   keepWarm: boolean;
   idleMs: number;
+  /** Shared memory for this agent. Absent for incognito: no memory in the prompt and no memory tools. */
+  memory?: { entries: Memory[]; tools: MemoryTools };
+  /** Don't let Claude keep this chat on disk (incognito). */
+  ephemeral?: boolean;
 }
 
 export type AgentErrorCode = 'not_signed_in' | 'usage_limit' | 'overloaded' | 'interrupted' | 'session_missing' | 'unknown';
@@ -55,6 +70,8 @@ export interface AgentBridge {
   warmSpare(agent: Agent, enabled: boolean): void;
   interrupt(conversationId: string): Promise<boolean>;
   forget(conversationId: string): void;
+  /** Whether a Claude process is loaded for this conversation. */
+  hasLive(conversationId: string): boolean;
   /** Sign-in state. `refresh` re-asks Claude Code instead of using the cached or last-error value. */
   status(refresh?: boolean): Promise<AuthStatus>;
   stats(): { liveSessions: number; spare: 'none' | 'starting' | 'ready' };
@@ -124,8 +141,54 @@ class Inbox implements AsyncIterable<SDKUserMessage> {
   }
 }
 
+interface ToolCtx {
+  tools?: MemoryTools;
+}
+
+export const MEMORY_TOOL_NAMES = ['mcp__memory__save_memory', 'mcp__memory__update_memory', 'mcp__memory__forget_memory'];
+
+/** In-process memory tools. `ctx.tools` is pointed at the current turn's handlers. */
+function memoryServer(ctx: ToolCtx) {
+  const reply = (text: string) => ({ content: [{ type: 'text' as const, text }] });
+  const use = (f: (t: MemoryTools) => string) => {
+    if (!ctx.tools) return reply('Memory is not available right now.');
+    try {
+      return reply(f(ctx.tools));
+    } catch (e) {
+      return reply(`Couldn’t change memory: ${(e as Error).message}`);
+    }
+  };
+  const content = z.string().min(1).max(300).describe('One short sentence about the user.');
+  return createSdkMcpServer({
+    name: 'memory',
+    version: '1.0.0',
+    tools: [
+      tool('save_memory', 'Save one lasting fact about the user to the shared memory.', { category: z.enum(MEMORY_CATEGORIES), content }, async (a) =>
+        use((t) => t.save(a.category, a.content)),
+      ),
+      tool('update_memory', 'Change a remembered fact (by its id) when it is no longer accurate.', { id: z.string(), content }, async (a) =>
+        use((t) => t.update(a.id, a.content)),
+      ),
+      tool('forget_memory', 'Forget a remembered fact (by its id).', { id: z.string() }, async (a) => use((t) => t.forget(a.id))),
+    ],
+  });
+}
+
+/** Everything after the base prompt: who the agent is, and what it remembers. */
+function agentSystemPrompt(agent: Agent, memory?: Memory[]) {
+  const parts = [agentPrompt(agent)];
+  if (memory) {
+    parts.push(MEMORY_GUIDE);
+    const block = renderMemoryBlock(memory);
+    if (block) parts.push(block);
+  }
+  return parts.join('\n\n');
+}
+
 interface Live {
   key: string;
+  ctx: ToolCtx;
+  seen: Map<string, string>;
   q: Query;
   inbox: Inbox;
   it: AsyncIterator<SDKMessage>;
@@ -149,7 +212,9 @@ export function cleanEnv(): Record<string, string | undefined> {
   return env;
 }
 
-const sessionKey = (a: Agent) => JSON.stringify([a.model, a.effort, a.instructions, a.allowedTools]);
+type StartReq = Omit<TurnRequest, 'prompt'>;
+const sessionKey = (r: StartReq) =>
+  JSON.stringify([r.agent.model, r.agent.effort, r.agent.name, r.agent.instructions, r.agent.personality, r.agent.allowedTools, Boolean(r.memory), Boolean(r.ephemeral)]);
 const toolsKey = (a: Agent) => JSON.stringify(a.allowedTools);
 
 function toolDetail(input: unknown): string | undefined {
@@ -161,7 +226,7 @@ function toolDetail(input: unknown): string | undefined {
 
 export class SdkBridge implements AgentBridge {
   private live = new Map<string, Live>();
-  private spare?: { proc?: SpareProcess; promise: Promise<SpareProcess | undefined>; toolsKey: string };
+  private spare?: { proc?: SpareProcess; promise: Promise<SpareProcess | undefined>; toolsKey: string; ctx: ToolCtx };
   private spareFailedAt = 0;
   private authOverride?: AuthStatus;
   private statusCache?: { at: number; value: AuthStatus };
@@ -175,15 +240,18 @@ export class SdkBridge implements AgentBridge {
     mkdirSync(this.workspace, { recursive: true });
   }
 
-  private hostOptions(agent: Agent): Options {
+  /** Options fixed for a process's whole life. `ctx` set = memory tools on. */
+  private hostOptions(agent: Agent, ctx?: ToolCtx, ephemeral = false): Options {
     return {
       tools: agent.allowedTools,
-      allowedTools: agent.allowedTools,
+      allowedTools: ctx ? [...agent.allowedTools, ...MEMORY_TOOL_NAMES] : agent.allowedTools,
       permissionMode: 'dontAsk',
       settingSources: [],
       strictMcpConfig: true,
       includePartialMessages: true,
       env: cleanEnv(),
+      ...(ctx ? { mcpServers: { memory: memoryServer(ctx) } } : {}),
+      ...(ephemeral ? { persistSession: false } : {}),
     };
   }
 
@@ -197,8 +265,9 @@ export class SdkBridge implements AgentBridge {
     if (this.spare && this.spare.toolsKey !== toolsKey(agent)) this.dropSpare();
     if (this.spare) return;
     if (Date.now() - this.spareFailedAt < 60_000) return; // back off after a failure
-    const entry: NonNullable<SdkBridge['spare']> = { toolsKey: toolsKey(agent), promise: Promise.resolve(undefined) };
-    entry.promise = prewarm({ options: { ...this.hostOptions(agent), systemPrompt: BASE_SYSTEM_PROMPT } }).then(
+    const ctx: ToolCtx = {};
+    const entry: NonNullable<SdkBridge['spare']> = { toolsKey: toolsKey(agent), promise: Promise.resolve(undefined), ctx };
+    entry.promise = prewarm({ options: { ...this.hostOptions(agent, ctx), systemPrompt: BASE_SYSTEM_PROMPT } }).then(
       (proc) => {
         entry.proc = proc;
         proc.exited.then(() => {
@@ -221,39 +290,52 @@ export class SdkBridge implements AgentBridge {
     s?.promise.then((p) => p?.close());
   }
 
-  private async takeSpare(agent: Agent): Promise<SpareProcess | undefined> {
+  private async takeSpare(agent: Agent): Promise<{ proc: SpareProcess; ctx: ToolCtx } | undefined> {
     const s = this.spare;
     if (!s || s.toolsKey !== toolsKey(agent)) return undefined;
     this.spare = undefined;
     // Only wait for a spare that is nearly ready; otherwise a cold start is as fast.
     const proc = await Promise.race([s.promise, new Promise<undefined>((r) => setTimeout(r, 1500, undefined))]);
     if (!proc) s.promise.then((p) => p?.close());
-    return proc;
+    return proc ? { proc, ctx: s.ctx } : undefined;
   }
 
   // ----- live sessions -----
 
-  private startCold(req: Omit<TurnRequest, 'prompt'>): Live {
+  private startCold(req: StartReq): Live {
     const inbox = new Inbox();
     const { agent } = req;
+    const ctx: ToolCtx = {};
     const q = query({
       prompt: inbox,
       options: {
-        ...this.hostOptions(agent),
+        ...this.hostOptions(agent, req.memory ? ctx : undefined, req.ephemeral),
         cwd: this.workspace,
         model: agent.model,
         effort: agent.effort,
-        systemPrompt: `${BASE_SYSTEM_PROMPT}\n\n${agent.instructions}`,
+        systemPrompt: `${BASE_SYSTEM_PROMPT}\n\n${agentSystemPrompt(agent, req.memory?.entries)}`,
         ...(req.sessionId ? { resume: req.sessionId } : {}),
       },
     });
-    return { key: sessionKey(agent), q, inbox, it: q[Symbol.asyncIterator](), sessionId: req.sessionId, busy: false, origin: 'cold', turns: 0 };
+    return {
+      key: sessionKey(req),
+      ctx,
+      seen: snapshot(req.memory?.entries ?? []),
+      q,
+      inbox,
+      it: q[Symbol.asyncIterator](),
+      sessionId: req.sessionId,
+      busy: false,
+      origin: 'cold',
+      turns: 0,
+    };
   }
 
-  private async startFromSpare(req: Omit<TurnRequest, 'prompt'>): Promise<Live | undefined> {
-    if (req.sessionId) return undefined; // a claim cannot resume an old session
-    const proc = await this.takeSpare(req.agent);
-    if (!proc) return undefined;
+  private async startFromSpare(req: StartReq): Promise<Live | undefined> {
+    if (req.sessionId || !req.memory || req.ephemeral) return undefined; // a claim can't resume; spares carry memory tools
+    const taken = await this.takeSpare(req.agent);
+    if (!taken) return undefined;
+    const { proc, ctx } = taken;
     const inbox = new Inbox();
     try {
       const q = proc.claim({
@@ -262,7 +344,7 @@ export class SdkBridge implements AgentBridge {
           cwd: this.workspace,
           model: req.agent.model,
           settings: { effortLevel: req.agent.effort } as never,
-          appendSystemPrompt: req.agent.instructions,
+          appendSystemPrompt: agentSystemPrompt(req.agent, req.memory.entries),
         },
       });
       // Any refusal, including option_not_applied (the model or effort was not taken), means this
@@ -274,7 +356,9 @@ export class SdkBridge implements AgentBridge {
         return undefined;
       }
       return {
-        key: sessionKey(req.agent),
+        key: sessionKey(req),
+        ctx,
+        seen: snapshot(req.memory.entries),
         q,
         inbox,
         it: q[Symbol.asyncIterator](),
@@ -305,16 +389,16 @@ export class SdkBridge implements AgentBridge {
     l.timer.unref();
   }
 
-  private async getLive(req: Omit<TurnRequest, 'prompt'>): Promise<Live> {
+  private async getLive(req: StartReq): Promise<Live> {
     const existing = this.live.get(req.conversationId);
-    if (existing && existing.key === sessionKey(req.agent)) return existing;
+    if (existing && existing.key === sessionKey(req)) return existing;
     if (existing) this.close(req.conversationId); // agent settings changed: restart and resume
     const l = (await this.startFromSpare(req)) ?? this.startCold(req);
     this.live.set(req.conversationId, l);
     return l;
   }
 
-  warm(req: Omit<TurnRequest, 'prompt'>) {
+  warm(req: StartReq) {
     if (!req.sessionId) return; // new conversations use the spare instead
     const existing = this.live.get(req.conversationId);
     if (existing) {
@@ -339,7 +423,14 @@ export class SdkBridge implements AgentBridge {
     const warmKind: 'live' | 'spare' | 'cold' = l.turns > 0 || l.prestarted ? 'live' : l.origin;
     l.busy = true;
     clearTimeout(l.timer);
-    l.inbox.push(req.prompt);
+    let prompt = req.prompt;
+    l.ctx.tools = req.memory?.tools;
+    if (req.memory) {
+      const note = memoryDelta(l.seen, req.memory.entries);
+      l.seen = snapshot(req.memory.entries);
+      if (note) prompt = `${note}\n\n${prompt}`;
+    }
+    l.inbox.push(prompt);
 
     let text = '';
     let firstTokenMs: number | undefined;
@@ -442,6 +533,10 @@ export class SdkBridge implements AgentBridge {
 
   forget(conversationId: string) {
     this.close(conversationId);
+  }
+
+  hasLive(conversationId: string) {
+    return this.live.has(conversationId);
   }
 
   async status(refresh = false): Promise<AuthStatus> {

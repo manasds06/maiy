@@ -33,6 +33,10 @@ class FakeBridge implements AgentBridge {
   forget(id: string) {
     this.forgotten.push(id);
   }
+  live = new Set<string>();
+  hasLive(id: string) {
+    return this.live.has(id);
+  }
   async status() {
     return { signedIn: true, method: 'claude.ai' };
   }
