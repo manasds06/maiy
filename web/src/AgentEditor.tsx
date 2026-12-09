@@ -4,6 +4,8 @@ import { api, type Agent, type Meta } from './api';
 const ABILITIES = [
   { id: 'WebSearch', label: 'Search the web' },
   { id: 'WebFetch', label: 'Read web pages' },
+  { id: 'Files', label: 'Read and write files in the workspace folder' },
+  { id: 'Commands', label: 'Run commands in the workspace folder (no internet)' },
 ];
 const ICONS = ['✦', '📚', '🔎', '🗓️', '💡', '🧭', '✍️', '🎧', '🏃', '💼'];
 
@@ -24,7 +26,7 @@ export function AgentEditor({ agent, onSaved, onDeleted, onCleared, onCancel }: 
     icon: agent?.icon ?? '✦',
     instructions: agent?.instructions ?? '',
     personality: agent?.personality ?? '',
-    allowedTools: agent?.allowedTools ?? ABILITIES.map((a) => a.id),
+    allowedTools: agent?.allowedTools ?? ['WebSearch', 'WebFetch'],
     model: agent?.model ?? 'claude-opus-5-5',
     effort: agent?.effort ?? 'low',
   });
@@ -118,7 +120,7 @@ export function AgentEditor({ agent, onSaved, onDeleted, onCleared, onCancel }: 
             </label>
           ))}
           <small className="muted">
-            {isGeneral ? 'General can always do everything. ' : ''}Every agent can use and update your shared memory. More abilities arrive with tasks.
+            {isGeneral ? 'General can always do everything. ' : ''}Every agent can use your shared memory, set reminders and start background tasks. Files and commands stay inside ~/PersonalAgent/workspace.
           </small>
           <label className="field">
             <span>Model</span>

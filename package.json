@@ -8,6 +8,9 @@
   "scripts": {
     "start": "npm run build -w web --if-present && node core/src/index.ts",
     "dev": "node scripts/dev.mjs",
+    "background:install": "node scripts/background.mjs install",
+    "background:uninstall": "node scripts/background.mjs uninstall",
+    "background:status": "node scripts/background.mjs status",
     "build": "npm run build -w web",
     "test": "npm test -w core",
     "test:smoke": "npm run test:smoke -w core",

@@ -4,6 +4,7 @@ import { api, INCOGNITO, sendMessage, type Agent, type MemoryNote, type Message,
 import { Markdown } from './Markdown';
 import { MemoryPage } from './MemoryPage';
 import { SettingsPage } from './Settings';
+import { TasksPage } from './TasksPage';
 
 interface Draft {
   text: string;
@@ -11,11 +12,27 @@ interface Draft {
   memory: MemoryNote[];
 }
 
-type View = 'chat' | 'settings' | 'memory' | 'edit-agent' | 'new-agent';
+type View = 'chat' | 'settings' | 'memory' | 'tasks' | 'edit-agent' | 'new-agent';
 
 const INCOGNITO_AGENT = { id: INCOGNITO, name: 'Incognito', icon: '🕶️' };
 
-const TOOL_LABEL: Record<string, string> = { WebSearch: 'Searching the web', WebFetch: 'Reading a page' };
+const TOOL_LABEL: Record<string, [running: string, done: string, icon: string]> = {
+  WebSearch: ['Searching the web', 'Searched', '⌕'],
+  WebFetch: ['Reading a page', 'Read', '↗'],
+  Read: ['Reading a file', 'Read file', '▤'],
+  Write: ['Writing a file', 'Wrote file', '✎'],
+  Edit: ['Editing a file', 'Edited file', '✎'],
+  Glob: ['Looking for files', 'Looked for files', '▤'],
+  Grep: ['Searching files', 'Searched files', '▤'],
+  Bash: ['Running a command', 'Ran', '›'],
+  mcp__tasks__create_reminder: ['Setting a reminder', 'Set a reminder', '⏰'],
+  mcp__tasks__schedule_task: ['Scheduling', 'Scheduled a task', '◷'],
+  mcp__tasks__list_schedules: ['Checking schedules', 'Checked schedules', '◷'],
+  mcp__tasks__cancel_schedule: ['Cancelling', 'Cancelled a schedule', '◷'],
+  mcp__tasks__start_task: ['Starting a task', 'Started a task', '◷'],
+  mcp__tasks__read_journal: ['Reading the journal', 'Read the journal', '❏'],
+  mcp__tasks__search_journal: ['Searching the journal', 'Searched the journal', '❏'],
+};
 
 function useTheme(theme: AppSettings['theme'] | undefined) {
   useEffect(() => {
@@ -55,6 +72,16 @@ export function App() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [view, setView] = useState<View>('chat');
   const [memoryRev, setMemoryRev] = useState(0);
+  const [tasksRev, setTasksRev] = useState(0);
+  const [activeTasks, setActiveTasks] = useState(0);
+  const [toast, setToast] = useState<{ title: string; body: string } | null>(null);
+  const [asTask, setAsTask] = useState(false);
+  const toastTimer = useRef<number | undefined>(undefined);
+  const showToast = (title: string, body = '') => {
+    setToast({ title, body });
+    clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 6000);
+  };
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -97,8 +124,28 @@ export function App() {
       setMessages((m) => m.map((x) => (x.id === d.messageId ? { ...x, memory: [...(x.memory ?? []), ...d.notes.filter((n) => !x.memory?.some((y) => y.id === n.id))] } : x)));
     });
     es.addEventListener('memory', () => setMemoryRev((r) => r + 1));
+    // Background work: tasks changing, schedules, notices, and messages posted into a chat.
+    es.addEventListener('task', () => setTasksRev((r) => r + 1));
+    es.addEventListener('schedules', () => setTasksRev((r) => r + 1));
+    es.addEventListener('notice', (ev) => {
+      const d = JSON.parse((ev as MessageEvent).data) as { title: string; body: string };
+      showToast(d.title, d.body);
+    });
+    es.addEventListener('messages', (ev) => {
+      const d = JSON.parse((ev as MessageEvent).data) as { agentId: string };
+      api.agents().then(setAgents);
+      if (d.agentId !== agentIdRef.current) return;
+      api.messages(d.agentId).then((p) => {
+        if (agentIdRef.current === d.agentId) appendMessages(p.messages);
+      });
+    });
     return () => es.close();
   }, []);
+
+  // How many tasks are working, for the sidebar.
+  useEffect(() => {
+    api.tasks().then((d) => setActiveTasks(d.tasks.filter((t) => t.status === 'running' || t.status === 'queued').length)).catch(() => {});
+  }, [tasksRev]);
 
   // Open an agent's thread at its latest messages. Leaving incognito throws that chat away.
   const prevAgentRef = useRef<string | null>(null);
@@ -178,6 +225,17 @@ export function App() {
     const isActive = () => agentIdRef.current === target;
     setInput('');
     if (inputRef.current) inputRef.current.style.height = 'auto';
+    if (asTask && target !== INCOGNITO) {
+      try {
+        const t = await api.startTask(target, text);
+        setAsTask(false);
+        showToast('Task started', `${t.title}. It reports back here when done.`);
+      } catch (err) {
+        setInput(text);
+        setStreamError((err as Error).message);
+      }
+      return;
+    }
     setStreamError(null);
     stickRef.current = true;
     // The first message of an incognito chat on this page starts a new one on the server.
@@ -284,6 +342,11 @@ export function App() {
             <span className="side-icon" aria-hidden>🕶️</span>
             Incognito
           </button>
+          <button className={`settings-link ${view === 'tasks' ? 'active' : ''}`} onClick={() => setView('tasks')}>
+            <span className="side-icon" aria-hidden>◷</span>
+            Tasks
+            {activeTasks > 0 && <span className="count" aria-label={`${activeTasks} working`}>{activeTasks}</span>}
+          </button>
           <button className={`settings-link ${view === 'memory' ? 'active' : ''}`} onClick={() => setView('memory')}>
             <span className="side-icon" aria-hidden>◆</span>
             Memory
@@ -302,6 +365,8 @@ export function App() {
             <h1>Settings</h1>
           ) : view === 'memory' ? (
             <h1>Memory</h1>
+          ) : view === 'tasks' ? (
+            <h1>Tasks</h1>
           ) : view === 'new-agent' ? (
             <h1>New agent</h1>
           ) : (
@@ -328,6 +393,8 @@ export function App() {
           <SettingsPage status={status} onStatus={recheckStatus} settings={settings} onSettings={setSettings} />
         ) : view === 'memory' ? (
           <MemoryPage agents={agents} rev={memoryRev} />
+        ) : view === 'tasks' ? (
+          <TasksPage agents={agents} rev={tasksRev} onOpenChat={openChat} />
         ) : view === 'new-agent' || (view === 'edit-agent' && realAgent) ? (
           <AgentEditor
             key={view === 'new-agent' ? 'new' : realAgent!.id}
@@ -391,7 +458,7 @@ export function App() {
                 ref={inputRef}
                 value={input}
                 rows={1}
-                placeholder={agent ? `Message ${agent.name}` : 'Message'}
+                placeholder={asTask && !incognito ? `Describe a job for ${agent?.name ?? 'the agent'} to do by itself` : agent ? `Message ${agent.name}` : 'Message'}
                 onFocus={warm}
                 onChange={(e) => {
                   setInput(e.target.value);
@@ -406,6 +473,20 @@ export function App() {
                   }
                 }}
               />
+              {!incognito && (
+                <button
+                  type="button"
+                  className={`task-toggle ${asTask ? 'on' : ''}`}
+                  aria-pressed={asTask}
+                  title="Run as a background task: the agent works on it by itself and reports back"
+                  onClick={() => {
+                    setAsTask((v) => !v);
+                    inputRef.current?.focus();
+                  }}
+                >
+                  ◷ Task
+                </button>
+              )}
               {busy ? (
                 <button type="button" className="send stop" onClick={stop} aria-label="Stop">■</button>
               ) : (
@@ -415,6 +496,12 @@ export function App() {
           </>
         )}
       </main>
+      {toast && (
+        <div className="notice" role="status">
+          <strong>{toast.title}</strong>
+          {toast.body && <span>{toast.body}</span>}
+        </div>
+      )}
     </div>
   );
 }
@@ -427,8 +514,8 @@ function ToolChips({ tools: all }: { tools: (ToolUse & { done?: boolean })[] }) 
     <div className="tools">
       {tools.map((t) => (
         <div key={t.id} className={`tool ${t.done === false ? 'running' : ''}`} title={t.detail}>
-          <span className="tool-icon">{t.name === 'WebFetch' ? '↗' : '⌕'}</span>
-          {t.done === false ? TOOL_LABEL[t.name] ?? t.name : t.name === 'WebSearch' ? 'Searched' : t.name === 'WebFetch' ? 'Read' : t.name}
+          <span className="tool-icon">{TOOL_LABEL[t.name]?.[2] ?? '·'}</span>
+          {TOOL_LABEL[t.name]?.[t.done === false ? 0 : 1] ?? t.name}
           {t.detail && <span className="tool-detail">{t.detail}</span>}
         </div>
       ))}

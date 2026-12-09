@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { api, type Agent, type Memory, type MemoryCategory } from './api';
+import { api, type Agent, type JournalEntry, type Memory, type MemoryCategory } from './api';
+import { Markdown } from './Markdown';
 
 const GROUPS: { id: MemoryCategory; label: string }[] = [
   { id: 'preference', label: 'Preferences' },
@@ -18,6 +19,10 @@ export function MemoryPage({ agents, rev }: { agents: Agent[]; rev: number }) {
   useEffect(() => {
     load();
   }, [rev]);
+  const [journal, setJournal] = useState<JournalEntry[]>([]);
+  useEffect(() => {
+    api.journal().then(setJournal).catch(() => {});
+  }, []);
 
   const who = (id: string | null) => {
     if (!id) return { icon: '✎', name: 'You' };
@@ -101,6 +106,18 @@ export function MemoryPage({ agents, rev }: { agents: Agent[]; rev: number }) {
               </section>
             );
           })}
+        {journal.length > 0 && (
+          <section className="card journal">
+            <h2>Journal</h2>
+            <small className="muted">Written each night from your chats and tasks. Ask any agent “what did I do last Tuesday?”</small>
+            {journal.map((j) => (
+              <details key={j.day}>
+                <summary>{new Date(`${j.day}T12:00`).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })}</summary>
+                <Markdown text={j.content} />
+              </details>
+            ))}
+          </section>
+        )}
         {items && items.length > 0 && (
           <section className="card">
             <div className="danger-zone">

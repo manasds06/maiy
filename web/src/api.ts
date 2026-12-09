@@ -25,7 +25,40 @@ export interface Agent {
   lastMessage?: { role: 'user' | 'assistant'; content: string; createdAt: number } | null;
 }
 export interface Page { messages: Message[]; hasMore: boolean }
-export interface Settings { keepWarm: boolean; idleMinutes: number; theme: 'system' | 'light' | 'dark' }
+export interface Settings {
+  keepWarm: boolean;
+  idleMinutes: number;
+  theme: 'system' | 'light' | 'dark';
+  briefs: { morning: string | null; evening: string | null };
+  nudges: boolean;
+}
+export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'stopped';
+export interface TaskStep { at: number; kind: 'tool' | 'text'; text: string }
+export interface Task {
+  id: string;
+  agentId: string;
+  title: string;
+  prompt: string;
+  status: TaskStatus;
+  result: string | null;
+  error: string | null;
+  steps: TaskStep[];
+  source: 'chat' | 'schedule' | 'user';
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+}
+export interface Schedule {
+  id: string;
+  agentId: string;
+  kind: 'reminder' | 'task';
+  text: string;
+  cron: string | null;
+  at: number | null;
+  nextRun: number | null;
+  lastRun: number | null;
+}
+export interface JournalEntry { day: string; content: string }
 export interface Status {
   auth: { signedIn: boolean | null; method?: string; email?: string; subscription?: string; detail?: string };
   liveSessions: number;
@@ -62,6 +95,11 @@ export const api = {
   forgetEverything: () => req<void>('DELETE', '/memory'),
   undoNote: (noteId: string) => req<{ note: MemoryNote }>('POST', `/memory/changes/${noteId}/undo`, {}),
   leaveIncognito: () => req<void>('DELETE', '/incognito'),
+  tasks: () => req<{ tasks: Task[]; schedules: Schedule[]; paused: boolean }>('GET', '/tasks'),
+  startTask: (agentId: string, prompt: string) => req<Task>('POST', '/tasks', { agentId, prompt }),
+  stopTask: (id: string) => req<{ stopped: boolean }>('POST', `/tasks/${id}/stop`, {}),
+  cancelSchedule: (id: string) => req<void>('DELETE', `/schedules/${id}`),
+  journal: () => req<JournalEntry[]>('GET', '/journal'),
   settings: () => req<Settings>('GET', '/settings'),
   updateSettings: (patch: Partial<Settings>) => req<Settings>('PATCH', '/settings', patch),
 };

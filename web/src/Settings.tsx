@@ -89,6 +89,45 @@ export function SettingsPage({ status, onStatus, settings, onSettings }: Props) 
             </label>
           </section>
         )}
+
+        {settings && (
+          <section className="card">
+            <h2>Briefs and nudges</h2>
+            <small className="muted">
+              maiy sends these as Mac notifications and posts them in General’s chat. They use a small, fast model so they barely touch your Claude plan.
+            </small>
+            {(['morning', 'evening'] as const).map((k) => {
+              const value = settings.briefs[k];
+              return (
+                <div key={k} className="brief-row">
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={value !== null}
+                      onChange={(e) => patchSettings({ briefs: { ...settings.briefs, [k]: e.target.checked ? (k === 'morning' ? '08:00' : '21:00') : null } })}
+                    />
+                    <span>{k === 'morning' ? 'Morning brief' : 'Evening brief'}</span>
+                  </label>
+                  {value !== null && (
+                    <input
+                      type="time"
+                      aria-label={`${k} brief time`}
+                      value={value}
+                      onChange={(e) => e.target.value && patchSettings({ briefs: { ...settings.briefs, [k]: e.target.value } })}
+                    />
+                  )}
+                </div>
+              );
+            })}
+            <label className="check">
+              <input type="checkbox" checked={settings.nudges} onChange={(e) => patchSettings({ nudges: e.target.checked })} />
+              <span>
+                Nudges
+                <small className="muted">At 12:30 and 17:30, a heads-up about deadlines coming up or things you said you’d do.</small>
+              </span>
+            </label>
+          </section>
+        )}
         {saved && <div className="toast">{saved}</div>}
       </div>
     </div>

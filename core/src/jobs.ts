@@ -12,6 +12,8 @@ const DAY = 24 * HOUR;
 /** A run missed while the Mac slept still happens on wake if it is less than this late. */
 const CATCH_UP = 12 * HOUR;
 const USAGE_PAUSE = HOUR;
+/** Briefs and nudges are about the moment: after this long they're skipped for the day. */
+const DAILY_LATE = 4 * HOUR;
 const NUDGE_TIMES = ['12:30', '17:30'];
 const NUDGE_REPEAT = 2 * DAY;
 const JOURNAL_TIME = '23:55';
@@ -320,7 +322,7 @@ export class Jobs {
   private due(name: string, hhmm: string): boolean {
     const now = this.now();
     const t = timeToday(now, hhmm);
-    if (t === null || now < t || now - t > CATCH_UP) return false;
+    if (t === null || now < t || now - t > DAILY_LATE) return false;
     return (this.d.tasks.jobLastRun(name) ?? 0) < t;
   }
 

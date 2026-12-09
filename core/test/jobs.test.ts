@@ -188,6 +188,13 @@ describe('briefs, nudges and journal', () => {
     expect(bridge.tasks).toHaveLength(2);
   });
 
+  it('a brief more than 4 hours late is skipped, not sent in the afternoon', async () => {
+    store.updateSettings({ briefs: { morning: '08:00', evening: null } });
+    now = at(9, 12, 30);
+    await jobs.tick();
+    expect(bridge.tasks).toHaveLength(0);
+  });
+
   it('nudges about a deadline, but not the same one twice in two days', async () => {
     store.updateSettings({ nudges: true });
     store.saveMemory({ category: 'deadline', content: 'Essay due December 11', agentId: null });
