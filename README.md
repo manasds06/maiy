@@ -1,6 +1,6 @@
 # maiy
 
-Personal AI agent with long-term memory, built with the Claude Agent SDK. A private, fast Claude assistant that runs on your Mac. Each agent has one ongoing chat, like texting a person: open it and pick up where you left off. Replies stream in, and agents can search the web and read pages. Memory, background tasks, more agents and a menu bar/notch app come in later phases.
+Personal AI agent with long-term memory, built with the Claude Agent SDK. A private, fast Claude assistant that runs on your Mac. Each agent has one ongoing chat, like texting a person: open it and pick up where you left off. Replies stream in, agents can search the web and read pages, and all your agents share one memory of you. Background tasks and a menu bar/notch app come in later phases.
 
 Everything runs on your own machine. The server listens on `127.0.0.1` only, so nothing on your network can reach it. Claude is used through the [Claude Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk) and your own **Claude Pro/Max subscription**. No API key is used.
 
