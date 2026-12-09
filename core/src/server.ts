@@ -425,6 +425,7 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
 
     if (resource === 'incognito') {
       if (id === 'messages' && method === 'POST') return incognitoTurn(req, res);
+      if (id === 'stop' && method === 'POST') return json(res, 200, { stopped: await bridge.interrupt(INCOGNITO) });
       if (!id && method === 'DELETE') {
         bridge.forget(INCOGNITO);
         incognito = [];

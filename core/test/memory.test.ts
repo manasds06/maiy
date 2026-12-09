@@ -139,6 +139,18 @@ describe('MemoryScheduler', () => {
     s.stop();
   });
 
+  it('tells the fact finder what the user undid, so it is not saved again', async () => {
+    const t = thread();
+    store.addMessage({ conversationId: t.id, role: 'user', content: "I'm vegetarian" });
+    const reply = store.addMessage({ conversationId: t.id, role: 'assistant', content: 'Noted' });
+    const { note } = store.saveMemory({ category: 'preference', content: 'Is vegetarian', agentId: GENERAL_AGENT_ID });
+    store.attachChanges([note.id], reply.id);
+    store.undoChange(note.id);
+    const extract = vi.fn(async (_p: string) => '{}');
+    await new MemoryScheduler({ store, extract, isBusy: () => false, onChanges: () => {} }).runNow(GENERAL_AGENT_ID);
+    expect(extract.mock.calls[0][0]).toMatch(/do not save[\s\S]*Is vegetarian/i);
+  });
+
   it('a failed extraction keeps the messages to try again later', async () => {
     const t = thread();
     store.addMessage({ conversationId: t.id, role: 'user', content: 'hi' });

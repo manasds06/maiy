@@ -1,10 +1,24 @@
 export interface ToolUse { id: string; name: string; detail?: string }
-export interface Message { id: string; conversationId: string; role: 'user' | 'assistant'; content: string; tools: ToolUse[]; error: string | null; createdAt: number }
+export interface MemoryNote { id: string; memoryId: string; kind: 'added' | 'updated' | 'forgotten'; content: string; undone: boolean }
+export interface Message {
+  id: string;
+  conversationId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  tools: ToolUse[];
+  error: string | null;
+  createdAt: number;
+  memory?: MemoryNote[];
+}
+export type MemoryCategory = 'preference' | 'person' | 'project' | 'deadline' | 'fact';
+export interface Memory { id: string; category: MemoryCategory; content: string; agentId: string | null; createdAt: number; updatedAt: number }
+export const INCOGNITO = 'incognito';
 export interface Agent {
   id: string;
   name: string;
   icon: string;
   instructions: string;
+  personality: string;
   allowedTools: string[];
   model: string;
   effort: string;
@@ -36,10 +50,18 @@ export const api = {
   meta: () => req<Meta>('GET', '/meta'),
   messages: (agentId: string, before?: string) => req<Page>('GET', `/agents/${agentId}/messages?limit=40${before ? `&before=${before}` : ''}`),
   clearHistory: (agentId: string) => req<void>('DELETE', `/agents/${agentId}/messages`),
-  stop: (agentId: string) => req<{ stopped: boolean }>('POST', `/agents/${agentId}/stop`, {}),
+  stop: (agentId: string) => req<{ stopped: boolean }>('POST', agentId === INCOGNITO ? '/incognito/stop' : `/agents/${agentId}/stop`, {}),
   warm: (agentId: string) => req<{ ok: boolean }>('POST', `/agents/${agentId}/warm`, {}),
   agents: () => req<Agent[]>('GET', '/agents'),
   updateAgent: (id: string, patch: Partial<Agent>) => req<Agent>('PATCH', `/agents/${id}`, patch),
+  createAgent: (a: Partial<Agent>) => req<Agent>('POST', '/agents', a),
+  deleteAgent: (id: string) => req<void>('DELETE', `/agents/${id}`),
+  memories: () => req<Memory[]>('GET', '/memory'),
+  editMemory: (id: string, content: string) => req<Memory>('PATCH', `/memory/${id}`, { content }),
+  deleteMemory: (id: string) => req<void>('DELETE', `/memory/${id}`),
+  forgetEverything: () => req<void>('DELETE', '/memory'),
+  undoNote: (noteId: string) => req<{ note: MemoryNote }>('POST', `/memory/changes/${noteId}/undo`, {}),
+  leaveIncognito: () => req<void>('DELETE', '/incognito'),
   settings: () => req<Settings>('GET', '/settings'),
   updateSettings: (patch: Partial<Settings>) => req<Settings>('PATCH', '/settings', patch),
 };
@@ -48,12 +70,13 @@ export type StreamEvent =
   | { event: 'start'; data: { userMessage: Message } }
   | { event: 'text'; data: { delta: string } }
   | { event: 'tool'; data: { status: 'start' | 'end'; tool: ToolUse } }
+  | { event: 'memory'; data: { notes: MemoryNote[] } }
   | { event: 'error'; data: { code: string; message: string } }
   | { event: 'done'; data: { message: Message | null; timing?: { firstTokenMs?: number; totalMs: number; warm: string } } };
 
 /** POST a message and read the server-sent events from the response body. */
 export async function sendMessage(agentId: string, text: string, onEvent: (e: StreamEvent) => void) {
-  const r = await fetch(`/api/agents/${agentId}/messages`, {
+  const r = await fetch(agentId === INCOGNITO ? '/api/incognito/messages' : `/api/agents/${agentId}/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ text }),

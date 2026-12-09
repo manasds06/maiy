@@ -1,26 +1,17 @@
 import { useEffect, useState } from 'react';
-import { api, type Agent, type Meta, type Settings, type Status } from './api';
+import { api, type Settings, type Status } from './api';
 
 interface Props {
   status: Status | null;
   onStatus: () => void;
   settings: Settings | null;
   onSettings: (s: Settings) => void;
-  onCleared: (agentId: string) => void;
 }
 
-export function SettingsPage({ status, onStatus, settings, onSettings, onCleared }: Props) {
-  const [agent, setAgent] = useState<Agent | null>(null);
-  const [meta, setMeta] = useState<Meta | null>(null);
-  const [instructions, setInstructions] = useState('');
+export function SettingsPage({ status, onStatus, settings, onSettings }: Props) {
   const [saved, setSaved] = useState<string | null>(null);
 
   useEffect(() => {
-    api.agents().then((as) => {
-      setAgent(as[0] ?? null);
-      setInstructions(as[0]?.instructions ?? '');
-    });
-    api.meta().then(setMeta);
     onStatus();
   }, [onStatus]);
 
@@ -29,28 +20,9 @@ export function SettingsPage({ status, onStatus, settings, onSettings, onCleared
     setTimeout(() => setSaved(null), 1500);
   };
 
-  const patchAgent = async (patch: Partial<Agent>) => {
-    if (!agent) return;
-    const a = await api.updateAgent(agent.id, patch);
-    setAgent(a);
-    flash('Saved');
-  };
-
   const patchSettings = async (patch: Partial<Settings>) => {
     onSettings(await api.updateSettings(patch));
     flash('Saved');
-  };
-
-  const clearHistory = async () => {
-    if (!agent) return;
-    if (!confirm(`Delete your whole chat history with ${agent.name}? This can’t be undone.`)) return;
-    try {
-      await api.clearHistory(agent.id);
-      onCleared(agent.id);
-      flash('History deleted');
-    } catch (e) {
-      alert((e as Error).message);
-    }
   };
 
   const auth = status?.auth;
@@ -87,51 +59,6 @@ export function SettingsPage({ status, onStatus, settings, onSettings, onCleared
             <button className="btn" onClick={onStatus}>Check again</button>
           </div>
         </section>
-
-        {agent && (
-          <section className="card">
-            <h2>
-              {agent.icon} {agent.name} agent
-            </h2>
-            <label className="field">
-              <span>Model</span>
-              <select value={agent.model} onChange={(e) => patchAgent({ model: e.target.value })}>
-                {meta?.models.map((m) => (
-                  <option key={m.id} value={m.id}>{m.label}</option>
-                ))}
-                {meta && !meta.models.some((m) => m.id === agent.model) && <option value={agent.model}>{agent.model}</option>}
-              </select>
-            </label>
-            <label className="field">
-              <span>Effort</span>
-              <div className="segmented">
-                {meta?.efforts.map((e) => (
-                  <button key={e} type="button" className={agent.effort === e ? 'on' : ''} onClick={() => patchAgent({ effort: e })}>
-                    {e}
-                  </button>
-                ))}
-              </div>
-              <small className="muted">Low is fastest for quick chats. Higher effort thinks longer.</small>
-            </label>
-            <label className="field">
-              <span>Instructions</span>
-              <textarea value={instructions} rows={6} onChange={(e) => setInstructions(e.target.value)} />
-            </label>
-            <div className="row end">
-              <button className="btn primary" disabled={instructions === agent.instructions} onClick={() => patchAgent({ instructions })}>
-                Save instructions
-              </button>
-            </div>
-            <small className="muted">Tools: {agent.allowedTools.join(', ')}</small>
-            <div className="danger-zone">
-              <div>
-                <strong>Delete chat history</strong>
-                <small className="muted">Removes every message with {agent.name} and starts the chat over.</small>
-              </div>
-              <button className="btn danger" onClick={clearHistory}>Delete history</button>
-            </div>
-          </section>
-        )}
 
         {settings && (
           <section className="card">

@@ -1,12 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { api, sendMessage, type Agent, type Message, type Settings as AppSettings, type Status, type ToolUse } from './api';
+import { AgentEditor } from './AgentEditor';
+import { api, INCOGNITO, sendMessage, type Agent, type MemoryNote, type Message, type Settings as AppSettings, type Status, type ToolUse } from './api';
 import { Markdown } from './Markdown';
+import { MemoryPage } from './MemoryPage';
 import { SettingsPage } from './Settings';
 
 interface Draft {
   text: string;
   tools: (ToolUse & { done: boolean })[];
+  memory: MemoryNote[];
 }
+
+type View = 'chat' | 'settings' | 'memory' | 'edit-agent' | 'new-agent';
+
+const INCOGNITO_AGENT = { id: INCOGNITO, name: 'Incognito', icon: '🕶️' };
 
 const TOOL_LABEL: Record<string, string> = { WebSearch: 'Searching the web', WebFetch: 'Reading a page' };
 
@@ -46,7 +53,8 @@ export function App() {
   const [input, setInput] = useState('');
   const [status, setStatus] = useState<Status | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [view, setView] = useState<'chat' | 'settings'>('chat');
+  const [view, setView] = useState<View>('chat');
+  const [memoryRev, setMemoryRev] = useState(0);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -80,15 +88,30 @@ export function App() {
     api.settings().then(setSettings);
   }, [refreshStatus]);
 
-  // Open an agent's thread at its latest messages.
+  // Memory news from the core: notes that arrive after a reply, and changes for the Memory page.
   useEffect(() => {
+    const es = new EventSource('/api/events');
+    es.addEventListener('notes', (ev) => {
+      const d = JSON.parse((ev as MessageEvent).data) as { agentId: string; messageId: string | null; notes: MemoryNote[] };
+      if (d.agentId !== agentIdRef.current || !d.messageId) return;
+      setMessages((m) => m.map((x) => (x.id === d.messageId ? { ...x, memory: [...(x.memory ?? []), ...d.notes.filter((n) => !x.memory?.some((y) => y.id === n.id))] } : x)));
+    });
+    es.addEventListener('memory', () => setMemoryRev((r) => r + 1));
+    return () => es.close();
+  }, []);
+
+  // Open an agent's thread at its latest messages. Leaving incognito throws that chat away.
+  const prevAgentRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevAgentRef.current === INCOGNITO && agentId !== INCOGNITO) api.leaveIncognito().catch(() => {});
+    prevAgentRef.current = agentId;
     agentIdRef.current = agentId;
     setStreamError(null);
     warmedRef.current = null;
     stickRef.current = true;
     setMessages([]);
     setHasMore(false);
-    if (!agentId) return;
+    if (!agentId || agentId === INCOGNITO) return;
     api.messages(agentId).then((p) => {
       if (agentIdRef.current !== agentId) return;
       setMessages(p.messages);
@@ -140,7 +163,7 @@ export function App() {
 
   // Get Claude ready as soon as the user starts typing, so the reply starts fast.
   const warm = () => {
-    if (agentId && warmedRef.current !== agentId) {
+    if (agentId && agentId !== INCOGNITO && warmedRef.current !== agentId) {
       warmedRef.current = agentId;
       api.warm(agentId).catch(() => {});
     }
@@ -159,11 +182,13 @@ export function App() {
     stickRef.current = true;
     const pending: Message = { id: `pending-${Date.now()}`, conversationId: '', role: 'user', content: text, tools: [], error: null, createdAt: Date.now() };
     setMessages((m) => [...m, pending]);
-    setDraftFor(target, () => ({ text: '', tools: [] }));
+    setDraftFor(target, () => ({ text: '', tools: [], memory: [] }));
     try {
       await sendMessage(target, text, (e) => {
         if (e.event === 'text') {
           setDraftFor(target, (d) => d && { ...d, text: d.text + e.data.delta });
+        } else if (e.event === 'memory') {
+          setDraftFor(target, (d) => d && { ...d, memory: [...d.memory, ...e.data.notes] });
         } else if (e.event === 'tool') {
           const t = e.data.tool;
           setDraftFor(target, (d) => {
@@ -205,7 +230,23 @@ export function App() {
     refreshAgents();
   };
 
-  const agent = agents.find((a) => a.id === agentId);
+  const undo = async (note: MemoryNote) => {
+    try {
+      await api.undoNote(note.id);
+      setMessages((m) => m.map((x) => (x.memory?.some((n) => n.id === note.id) ? { ...x, memory: x.memory.map((n) => (n.id === note.id ? { ...n, undone: true } : n)) } : x)));
+    } catch (e) {
+      setStreamError((e as Error).message);
+    }
+  };
+
+  const openChat = (id: string) => {
+    setAgentId(id);
+    setView('chat');
+  };
+
+  const incognito = agentId === INCOGNITO;
+  const realAgent = agents.find((a) => a.id === agentId);
+  const agent = incognito ? INCOGNITO_AGENT : realAgent;
   const signedOut = status?.auth.signedIn === false;
 
   return (
@@ -216,11 +257,8 @@ export function App() {
           {agents.map((a) => (
             <button
               key={a.id}
-              className={`agent-row ${a.id === agentId && view === 'chat' ? 'active' : ''}`}
-              onClick={() => {
-                setAgentId(a.id);
-                setView('chat');
-              }}
+              className={`agent-row ${a.id === agentId && (view === 'chat' || view === 'edit-agent') ? 'active' : ''}`}
+              onClick={() => openChat(a.id)}
             >
               <span className="avatar" aria-hidden>{a.icon}</span>
               <span className="agent-text">
@@ -234,8 +272,20 @@ export function App() {
               </span>
             </button>
           ))}
+          <button className={`new-agent ${view === 'new-agent' ? 'active' : ''}`} onClick={() => setView('new-agent')}>
+            <span className="avatar outline" aria-hidden>+</span>
+            New agent
+          </button>
         </nav>
         <div className="sidebar-bottom">
+          <button className={`settings-link ${incognito && view === 'chat' ? 'active' : ''}`} onClick={() => openChat(INCOGNITO)}>
+            <span className="side-icon" aria-hidden>🕶️</span>
+            Incognito
+          </button>
+          <button className={`settings-link ${view === 'memory' ? 'active' : ''}`} onClick={() => setView('memory')}>
+            <span className="side-icon" aria-hidden>◆</span>
+            Memory
+          </button>
           <button className={`settings-link ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}>
             <span className={`dot ${status?.auth.signedIn ? 'ok' : status?.auth.signedIn === false ? 'bad' : ''}`} />
             Settings
@@ -248,11 +298,18 @@ export function App() {
           <button className="icon-btn" aria-label="Toggle sidebar" onClick={() => setSidebarOpen((o) => !o)}>☰</button>
           {view === 'settings' ? (
             <h1>Settings</h1>
+          ) : view === 'memory' ? (
+            <h1>Memory</h1>
+          ) : view === 'new-agent' ? (
+            <h1>New agent</h1>
           ) : (
             agent && (
               <div className="topbar-agent">
-                <span className="avatar small" aria-hidden>{agent.icon}</span>
-                <h1>{agent.name}</h1>
+                <span className={`avatar small ${incognito ? 'outline' : ''}`} aria-hidden>{agent.icon}</span>
+                <h1>{view === 'edit-agent' ? `Edit ${agent.name}` : agent.name}</h1>
+                {view === 'chat' && realAgent && (
+                  <button className="btn ghost" onClick={() => setView('edit-agent')}>Edit</button>
+                )}
               </div>
             )
           )}
@@ -266,29 +323,55 @@ export function App() {
         )}
 
         {view === 'settings' ? (
-          <SettingsPage status={status} onStatus={recheckStatus} settings={settings} onSettings={setSettings} onCleared={onCleared} />
+          <SettingsPage status={status} onStatus={recheckStatus} settings={settings} onSettings={setSettings} />
+        ) : view === 'memory' ? (
+          <MemoryPage agents={agents} rev={memoryRev} />
+        ) : view === 'new-agent' || (view === 'edit-agent' && realAgent) ? (
+          <AgentEditor
+            key={view === 'new-agent' ? 'new' : realAgent!.id}
+            agent={view === 'new-agent' ? null : realAgent!}
+            onSaved={(a) => {
+              refreshAgents();
+              openChat(a.id);
+            }}
+            onDeleted={() => {
+              refreshAgents();
+              openChat('general');
+            }}
+            onCleared={(id) => {
+              onCleared(id);
+              setView('chat');
+            }}
+            onCancel={() => setView('chat')}
+          />
         ) : (
           <>
-            <div className="messages" ref={scrollRef} onScroll={onScroll}>
+            {incognito && <div className="incognito-banner">Incognito. This chat isn’t saved and doesn’t use memory. It disappears when you leave.</div>}
+            <div className={`messages ${incognito ? 'incognito' : ''}`} ref={scrollRef} onScroll={onScroll}>
               <div className="messages-inner">
                 {hasMore && <div className="older">{loadingOlder ? 'Loading earlier messages…' : ''}</div>}
                 {messages.length === 0 && !draft && agent && (
                   <div className="hello">
-                    <span className="avatar large" aria-hidden>{agent.icon}</span>
+                    <span className={`avatar large ${incognito ? 'outline' : ''}`} aria-hidden>{agent.icon}</span>
                     <h2>{agent.name}</h2>
-                    <p>This is your ongoing chat with {agent.name}. It keeps going, so pick up wherever you left off.</p>
+                    <p>
+                      {incognito
+                        ? 'Ask anything. Nothing here is remembered or kept.'
+                        : `This is your ongoing chat with ${agent.name}. It keeps going, so pick up wherever you left off.`}
+                    </p>
                   </div>
                 )}
                 {messages.map((m, i) => (
                   <div key={m.id}>
                     {(i === 0 || dayKey(m.createdAt) !== dayKey(messages[i - 1].createdAt)) && <div className="day">{dayLabel(m.createdAt)}</div>}
-                    <MessageView m={m} />
+                    <MessageView m={m} onUndo={undo} />
                   </div>
                 ))}
                 {draft && (
                   <div className="msg assistant">
                     <ToolChips tools={draft.tools} />
-                    {draft.text ? <Markdown text={draft.text} /> : draft.tools.every((t) => t.done) && <div className="thinking"><span /><span /><span /></div>}
+                    {draft.text ? <Markdown text={draft.text} /> : draft.tools.every((t) => t.done || t.name.startsWith('mcp__memory__')) && <div className="thinking"><span /><span /><span /></div>}
+                    <MemoryNotes notes={draft.memory} />
                   </div>
                 )}
                 {streamError && <div className="msg-error">{streamError}</div>}
@@ -334,7 +417,9 @@ export function App() {
   );
 }
 
-function ToolChips({ tools }: { tools: (ToolUse & { done?: boolean })[] }) {
+function ToolChips({ tools: all }: { tools: (ToolUse & { done?: boolean })[] }) {
+  // Memory changes show as notes under the reply instead.
+  const tools = all.filter((t) => !t.name.startsWith('mcp__memory__'));
   if (!tools.length) return null;
   return (
     <div className="tools">
@@ -349,7 +434,26 @@ function ToolChips({ tools }: { tools: (ToolUse & { done?: boolean })[] }) {
   );
 }
 
-function MessageView({ m }: { m: Message }) {
+const NOTE_LABEL: Record<MemoryNote['kind'], string> = { added: 'Saved to memory', updated: 'Updated memory', forgotten: 'Forgot' };
+
+function MemoryNotes({ notes, onUndo }: { notes?: MemoryNote[]; onUndo?: (n: MemoryNote) => void }) {
+  if (!notes?.length) return null;
+  return (
+    <ul className="notes">
+      {notes.map((n) => (
+        <li key={n.id} className={`note ${n.undone ? 'undone' : ''}`}>
+          <span className="note-mark" aria-hidden>◆</span>
+          <span className="note-text">
+            {NOTE_LABEL[n.kind]}: {n.content}
+          </span>
+          {n.undone ? <span className="note-state">Undone</span> : onUndo && <button className="link" onClick={() => onUndo(n)}>Undo</button>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function MessageView({ m, onUndo }: { m: Message; onUndo: (n: MemoryNote) => void }) {
   if (m.role === 'user') {
     return (
       <div className="msg user">
@@ -362,6 +466,7 @@ function MessageView({ m }: { m: Message }) {
       <ToolChips tools={m.tools} />
       {m.content && <Markdown text={m.content} />}
       {m.error && <div className="msg-error">{m.error}</div>}
+      <MemoryNotes notes={m.memory} onUndo={onUndo} />
     </div>
   );
 }

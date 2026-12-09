@@ -30,7 +30,7 @@ export function memoryDelta(seen: Map<string, string>, entries: Memory[]): strin
   const changed = entries.filter((m) => seen.get(m.id) !== now.get(m.id));
   const gone = [...seen.keys()].filter((id) => !now.has(id));
   if (!changed.length && !gone.length) return '';
-  const parts = ['(Memory update since your last message. New or changed:'];
+  const parts = ['(Memory update since your last message; use it quietly, without mentioning it unless asked. New or changed:'];
   if (changed.length) parts.push(changed.map(line).join('\n'));
   else parts.push('none');
   if (gone.length) parts.push(`Forgotten (no longer true or removed by the user): ${gone.join(', ')}`);
@@ -40,24 +40,25 @@ export function memoryDelta(seen: Map<string, string>, entries: Memory[]): strin
 export const MEMORY_GUIDE = [
   'You share a long-term memory with the user’s other agents.',
   'Use what you remember naturally, without announcing it.',
-  'When the user tells you something lasting about themselves (preferences, people, projects, deadlines, important facts) or says “remember…”, save it with save_memory as one short sentence.',
+  'When the user tells you something lasting about themselves (preferences, people, projects, deadlines, important facts) or says “remember…”, save it with save_memory as one short sentence without the word “user” (for example “Younger brother Kiran loves robotics”).',
   'Use update_memory when a remembered fact changes, and forget_memory when the user asks you to forget something or it is no longer true.',
   'Don’t save passing small talk, secrets like passwords, or things only useful in this one conversation.',
 ].join(' ');
 
-export function buildExtractionPrompt(transcript: Pick<Message, 'role' | 'content'>[], entries: Memory[]): string {
+export function buildExtractionPrompt(transcript: Pick<Message, 'role' | 'content'>[], entries: Memory[], rejected: string[] = []): string {
   const chat = transcript.map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`).join('\n\n');
   const known = entries.length ? entries.map(line).join('\n') : '(nothing yet)';
   return [
     'Read this recent chat between the user and their assistant. Find lasting facts about the USER worth remembering for future chats:',
     'preferences, people in their life, their projects, deadlines and dates, and other important facts. Skip small talk, one-off requests, the assistant’s own statements, and secrets like passwords.',
     'Don’t repeat what is already remembered. If the chat changes a remembered fact, update it by id.',
-    `Categories: ${MEMORY_CATEGORIES.join(', ')}. Each fact is one short sentence (under 200 characters), written about the user ("Has a sister called Asha").`,
+    `Categories: ${MEMORY_CATEGORIES.join(', ')}. Each fact is one short sentence (under 200 characters) about the user, without the word "user" ("Has a sister called Asha", "Essay due Friday, Dec 18").`,
     'Reply with JSON only, in this shape: {"add":[{"category":"...","content":"..."}],"update":[{"id":"...","content":"..."}]}. Reply {"add":[],"update":[]} if there is nothing.',
     '',
     'Already remembered:',
     known,
     '',
+    ...(rejected.length ? ['The user removed these from memory. Do not save them again:', ...rejected.map((r) => `- ${r}`), ''] : []),
     'Chat:',
     chat,
   ].join('\n');
@@ -149,7 +150,8 @@ export class MemoryScheduler {
       let entries = store.listMemories();
       let answer: string;
       try {
-        answer = await this.opts.extract(buildExtractionPrompt(transcript, entries));
+        const rejected = messages.flatMap((m) => m.memory.filter((n) => n.undone && n.kind !== 'forgotten').map((n) => n.content));
+        answer = await this.opts.extract(buildExtractionPrompt(transcript, entries, rejected));
       } catch {
         return; // try again after the next chat
       }

@@ -196,4 +196,10 @@ describe('incognito', () => {
     await call('POST', '/api/incognito/messages', { text: 'fresh' });
     expect(bridge.calls.at(-1)!.prompt).toBe('fresh');
   });
+
+  it('can be stopped', async () => {
+    const r = await call('POST', '/api/incognito/stop', {});
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({ stopped: true });
+  });
 });

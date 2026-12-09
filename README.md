@@ -47,9 +47,11 @@ docs/   Product notes and performance measurements
 mac/    Placeholder for the future Swift menu bar/notch app
 ```
 
-- **Data** lives in `~/Library/Application Support/PersonalAgent/personal-agent.db` (agents, each agent's chat, messages, settings).
-- **Claude's working folder** is `~/PersonalAgent/workspace`. Phase 1 has no file or shell tools, only `WebSearch` and `WebFetch`.
-- **Agents**: one built-in agent, *General* (Opus 5.5, low effort). You can change its model, effort and instructions, or delete its chat history, in Settings. Long chats keep going: Claude Code summarizes older parts automatically, and if Claude ever loses a chat's session, maiy starts a new one with the recent messages.
+- **Data** lives in `~/Library/Application Support/PersonalAgent/personal-agent.db` (agents, each agent's chat, memory, settings).
+- **Claude's working folder** is `~/PersonalAgent/workspace`. Agents have no file or shell tools yet, only `WebSearch` and `WebFetch`.
+- **Agents**: *General* (Opus 5.5, low effort) can do everything and can't be deleted. Make more with **New agent**: a name, an icon, a job, a personality, which abilities it gets, and its model and effort. Each agent has one ongoing chat. Long chats keep going: Claude Code summarizes older parts automatically, and if Claude ever loses a chat's session, maiy starts a new one with the recent messages.
+- **Memory**: all agents share one memory of you (preferences, people, projects, deadlines, other facts). An agent saves a fact when you say “remember…”, or when it notices something lasting; about 90 seconds after you stop chatting, a small model (Haiku) also looks over the new messages for facts. Each save shows as a note under the reply with **Undo**. Every agent starts with what maiy knows, and changes made mid-chat ride along with your next message. The **Memory** page lists everything, with edit, delete and **Forget everything**.
+- **Incognito**: a temporary chat that doesn't see or change memory, isn't saved by maiy or by Claude, and disappears when you leave it.
 
 ## Speed
 

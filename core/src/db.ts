@@ -375,7 +375,7 @@ export class Store {
       .prepare('SELECT rowid AS _r, * FROM messages WHERE conversation_id = ? AND rowid > ? ORDER BY rowid DESC LIMIT ?')
       .all(conversationId, rowid, limit)
       .reverse();
-    return { messages: rows.map(toMessage), lastRowid: rows.length ? Number(rows[rows.length - 1]._r) : rowid };
+    return { messages: this.withNotes(rows.map(toMessage)), lastRowid: rows.length ? Number(rows[rows.length - 1]._r) : rowid };
   }
 
   memoryCheckpoint(conversationId: string): number {

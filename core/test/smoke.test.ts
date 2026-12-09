@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SdkBridge } from '../src/agent.ts';
 import { Store } from '../src/db.ts';
+import { sdkExtractor } from '../src/extract.ts';
+import { buildExtractionPrompt, parseExtraction } from '../src/memory.ts';
 
 describe.runIf(process.env.SMOKE === '1')('smoke: real Claude via subscription', () => {
   it('answers a short message and remembers it on the follow-up', async () => {
@@ -30,5 +32,21 @@ describe.runIf(process.env.SMOKE === '1')('smoke: real Claude via subscription',
     } finally {
       await bridge.shutdown();
     }
+  }, 120_000);
+
+  it('finds a lasting fact in a chat with the small model', async () => {
+    const t0 = Date.now();
+    const answer = await sdkExtractor(
+      buildExtractionPrompt(
+        [
+          { role: 'user', content: 'My cousin Tara is visiting from Pokhara next week, and I want to plan a hike.' },
+          { role: 'assistant', content: 'Fun! How long a hike are you thinking?' },
+        ],
+        [],
+      ),
+    );
+    const ops = parseExtraction(answer, new Set());
+    console.log('[smoke] extraction', Date.now() - t0, 'ms', JSON.stringify(ops));
+    expect(ops.add.some((a) => /tara/i.test(a.content))).toBe(true);
   }, 120_000);
 });
