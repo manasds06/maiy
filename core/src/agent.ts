@@ -138,7 +138,7 @@ interface Live {
   interrupted?: boolean;
 }
 
-function cleanEnv(): Record<string, string | undefined> {
+export function cleanEnv(): Record<string, string | undefined> {
   const env = { ...process.env };
   // Use the Claude Pro/Max subscription sign-in, never an API key.
   delete env.ANTHROPIC_API_KEY;
