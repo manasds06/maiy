@@ -90,15 +90,42 @@ const toMessage = (r: Row): Message => ({
 
 export class Store {
   readonly db: DatabaseSync;
+  private readonly path: string;
 
   constructor(path: string) {
+    this.path = path;
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;');
     this.migrate();
   }
 
+  private version(): number {
+    return (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version;
+  }
+
+  /**
+   * Version 1: one continuous thread per agent. Phase-1 databases could hold several chats per
+   * agent (only test chats existed), so they are backed up next to the database and then cleared.
+   */
+  private migrateToV1() {
+    const hasOldChats =
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversations'").get() &&
+      this.db.prepare('SELECT 1 FROM conversations LIMIT 1').get();
+    if (hasOldChats) {
+      if (this.path !== ':memory:') {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const backup = `${this.path}.backup-${stamp}`;
+        this.db.prepare('VACUUM INTO ?').run(backup);
+        console.log(`maiy: moved to one chat per agent. Your old chats were saved to ${backup}`);
+      }
+      this.db.exec('DELETE FROM messages; DELETE FROM conversations;');
+    }
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS conversations_one_per_agent ON conversations(agent_id); PRAGMA user_version = 1;');
+  }
+
   private migrate() {
+    const startVersion = this.version();
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS agents (
         id TEXT PRIMARY KEY,
@@ -130,11 +157,13 @@ export class Store {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation_id, created_at);
+      CREATE INDEX IF NOT EXISTS messages_thread ON messages(conversation_id); -- ordered by rowid within a thread
       CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
     `);
+    if (startVersion < 1) this.migrateToV1();
     const now = Date.now();
     this.db
       .prepare(
@@ -164,30 +193,28 @@ export class Store {
     return this.getAgent(id);
   }
 
-  // Conversations
-  listConversations(): Conversation[] {
-    return this.db.prepare('SELECT * FROM conversations ORDER BY updated_at DESC').all().map(toConversation);
-  }
-
+  // Threads: each agent has exactly one continuous conversation.
   getConversation(id: string): Conversation | undefined {
     const r = this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
     return r ? toConversation(r) : undefined;
   }
 
-  createConversation(input: { title?: string; agentId?: string } = {}): Conversation {
+  threadFor(agentId: string): Conversation {
+    const r = this.db.prepare('SELECT * FROM conversations WHERE agent_id = ?').get(agentId);
+    if (r) return toConversation(r);
+    const agent = this.getAgent(agentId);
+    if (!agent) throw new Error(`Unknown agent: ${agentId}`);
     const now = Date.now();
-    const id = randomUUID();
-    const agentId = input.agentId ?? GENERAL_AGENT_ID;
-    if (!this.getAgent(agentId)) throw new Error(`Unknown agent: ${agentId}`);
     this.db
       .prepare('INSERT INTO conversations (id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
-      .run(id, agentId, input.title?.trim() || 'New chat', now, now);
-    return this.getConversation(id)!;
+      .run(randomUUID(), agentId, agent.name, now, now);
+    return this.threadFor(agentId);
   }
 
-  renameConversation(id: string, title: string) {
-    const r = this.db.prepare('UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?').run(title.trim() || 'Untitled', Date.now(), id);
-    return r.changes > 0 ? this.getConversation(id) : undefined;
+  clearThread(agentId: string) {
+    const t = this.threadFor(agentId);
+    this.db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(t.id);
+    this.setSessionId(t.id, null);
   }
 
   setSessionId(id: string, sessionId: string | null) {
@@ -198,16 +225,19 @@ export class Store {
     this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(Date.now(), id);
   }
 
-  deleteConversation(id: string): boolean {
-    return this.db.prepare('DELETE FROM conversations WHERE id = ?').run(id).changes > 0;
-  }
-
   // Messages
-  listMessages(conversationId: string): Message[] {
-    return this.db
-      .prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid')
-      .all(conversationId)
-      .map(toMessage);
+  /** The newest `limit` messages (oldest first), or the ones just before message `before`. */
+  pageMessages(conversationId: string, opts: { before?: string; limit?: number } = {}): { messages: Message[]; hasMore: boolean } {
+    const limit = Math.max(1, Math.min(Math.floor(opts.limit ?? 50), 500));
+    const cursor = opts.before
+      ? (this.db.prepare('SELECT rowid AS r FROM messages WHERE id = ? AND conversation_id = ?').get(opts.before, conversationId) as { r: number } | undefined)?.r
+      : undefined;
+    if (opts.before && cursor === undefined) return { messages: [], hasMore: false };
+    const rows = this.db
+      .prepare(`SELECT * FROM messages WHERE conversation_id = ? ${cursor !== undefined ? 'AND rowid < ?' : ''} ORDER BY rowid DESC LIMIT ?`)
+      .all(...([conversationId, ...(cursor !== undefined ? [cursor] : []), limit + 1] as [string, ...number[]]));
+    const hasMore = rows.length > limit;
+    return { messages: rows.slice(0, limit).reverse().map(toMessage), hasMore };
   }
 
   addMessage(m: Omit<Message, 'id' | 'createdAt' | 'tools' | 'error'> & Partial<Pick<Message, 'tools' | 'error'>>): Message {

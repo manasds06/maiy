@@ -1,6 +1,6 @@
 # maiy
 
-Personal AI agent with long-term memory, built with the Claude Agent SDK. A private, fast Claude assistant that runs on your Mac. Phase 1 is a chat app: streaming replies, web search and web page reading, and conversations that keep their context. Memory, background tasks, more agents and a menu bar/notch app come in later phases.
+Personal AI agent with long-term memory, built with the Claude Agent SDK. A private, fast Claude assistant that runs on your Mac. Each agent has one ongoing chat, like texting a person: open it and pick up where you left off. Replies stream in, and agents can search the web and read pages. Memory, background tasks, more agents and a menu bar/notch app come in later phases.
 
 Everything runs on your own machine. The server listens on `127.0.0.1` only, so nothing on your network can reach it. Claude is used through the [Claude Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk) and your own **Claude Pro/Max subscription**. No API key is used.
 
@@ -47,15 +47,15 @@ docs/   Product notes and performance measurements
 mac/    Placeholder for the future Swift menu bar/notch app
 ```
 
-- **Data** lives in `~/Library/Application Support/PersonalAgent/personal-agent.db` (agents, conversations, messages, settings).
+- **Data** lives in `~/Library/Application Support/PersonalAgent/personal-agent.db` (agents, each agent's chat, messages, settings).
 - **Claude's working folder** is `~/PersonalAgent/workspace`. Phase 1 has no file or shell tools, only `WebSearch` and `WebFetch`.
-- **Agents**: one built-in agent, *General* (Opus 5.5, low effort). You can change its model, effort and instructions in Settings.
+- **Agents**: one built-in agent, *General* (Opus 5.5, low effort). You can change its model, effort and instructions, or delete its chat history, in Settings. Long chats keep going: Claude Code summarizes older parts automatically, and if Claude ever loses a chat's session, maiy starts a new one with the recent messages.
 
 ## Speed
 
-- **New chats** claim a pre-started ("warm") Claude process, so the first word arrives in well under a second. You can turn this off in Settings to save about 250 MB of memory.
-- **Follow-ups** reuse the conversation's running Claude process, which stays open for a few minutes after each reply (configurable).
-- **Reopening an older chat** starts its process as soon as you click into the message box.
+- **When maiy opens** it gets Claude ready for General, so the first reply starts in well under a second. You can turn this off in Settings.
+- **Follow-ups** reuse the running Claude process, which stays loaded for a few minutes after each reply (configurable), then frees its memory.
+- **Clicking into the message box** gets Claude ready again if it was unloaded.
 
 See [docs/performance.md](docs/performance.md) for measured numbers.
 

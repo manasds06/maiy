@@ -159,6 +159,12 @@ describe('SdkBridge with a mocked SDK', () => {
     expect((await bridge.status(true)).signedIn).toBe(true);
   });
 
+  it('reports a lost Claude session so the app can start a new one', async () => {
+    sdk.script.push([{ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['No conversation found with session ID: abc'], session_id: 'abc' }]);
+    const r = await bridge.runTurn(req({ sessionId: 'abc' }), () => {});
+    expect(r.error?.code).toBe('session_missing');
+  });
+
   it('does not mistake unrelated errors for sign-in problems', () => {
     expect(classifyError('Failed to fetch author page')).toBe('unknown');
     expect(classifyError('Request failed: authorization header missing on target site')).toBe('unknown');

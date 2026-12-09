@@ -6,9 +6,10 @@ interface Props {
   onStatus: () => void;
   settings: Settings | null;
   onSettings: (s: Settings) => void;
+  onCleared: (agentId: string) => void;
 }
 
-export function SettingsPage({ status, onStatus, settings, onSettings }: Props) {
+export function SettingsPage({ status, onStatus, settings, onSettings, onCleared }: Props) {
   const [agent, setAgent] = useState<Agent | null>(null);
   const [meta, setMeta] = useState<Meta | null>(null);
   const [instructions, setInstructions] = useState('');
@@ -40,6 +41,18 @@ export function SettingsPage({ status, onStatus, settings, onSettings }: Props) 
     flash('Saved');
   };
 
+  const clearHistory = async () => {
+    if (!agent) return;
+    if (!confirm(`Delete your whole chat history with ${agent.name}? This can’t be undone.`)) return;
+    try {
+      await api.clearHistory(agent.id);
+      onCleared(agent.id);
+      flash('History deleted');
+    } catch (e) {
+      alert((e as Error).message);
+    }
+  };
+
   const auth = status?.auth;
 
   return (
@@ -61,7 +74,7 @@ export function SettingsPage({ status, onStatus, settings, onSettings }: Props) 
                 <>
                   <strong>Not signed in</strong>
                   <div className="muted">
-                    Open Terminal and run <code>claude auth login</code>, then sign in with your Claude Pro or Max account. Personal Agent never uses an API key.
+                    Open Terminal and run <code>claude auth login</code>, then sign in with your Claude Pro or Max account. maiy never uses an API key.
                   </div>
                 </>
               ) : (
@@ -110,6 +123,13 @@ export function SettingsPage({ status, onStatus, settings, onSettings }: Props) 
               </button>
             </div>
             <small className="muted">Tools: {agent.allowedTools.join(', ')}</small>
+            <div className="danger-zone">
+              <div>
+                <strong>Delete chat history</strong>
+                <small className="muted">Removes every message with {agent.name} and starts the chat over.</small>
+              </div>
+              <button className="btn danger" onClick={clearHistory}>Delete history</button>
+            </div>
           </section>
         )}
 
@@ -129,12 +149,12 @@ export function SettingsPage({ status, onStatus, settings, onSettings }: Props) 
             <label className="check">
               <input type="checkbox" checked={settings.keepWarm} onChange={(e) => patchSettings({ keepWarm: e.target.checked })} />
               <span>
-                Keep Claude warm for new chats
-                <small className="muted">Faster first reply in a new chat. Uses about 250 MB of memory while waiting.</small>
+                Get Claude ready when maiy opens
+                <small className="muted">The first reply after opening maiy starts faster. Claude stays loaded for the time below, then frees its memory (about 250 MB).</small>
               </span>
             </label>
             <label className="field">
-              <span>Keep a chat’s Claude process open after a reply</span>
+              <span>Keep Claude loaded after a reply for</span>
               <div className="row">
                 <input type="number" min={1} max={120} value={settings.idleMinutes} onChange={(e) => patchSettings({ idleMinutes: Number(e.target.value) || 1 })} />
                 <span className="muted">minutes</span>

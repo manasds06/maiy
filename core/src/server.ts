@@ -4,7 +4,7 @@ import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AgentBridge, TurnEvent } from './agent.ts';
 import { EFFORTS, MODELS } from './config.ts';
-import type { AppSettings, Store } from './db.ts';
+import type { Agent, AppSettings, Store } from './db.ts';
 
 export interface AppDeps {
   store: Store;
@@ -73,42 +73,51 @@ const str = (v: unknown, field: string, max = 100_000) => {
   return v;
 };
 
-export function createApp({ store, bridge, webDist }: AppDeps): Server {
+export function createApp({ store, bridge, webDist }: AppDeps): Server & { warmAgent: (a: Agent) => void } {
   const running = new Set<string>();
 
-  const agentFor = (agentId: string) => {
-    const a = store.getAgent(agentId);
-    if (!a) throw new HttpError(500, 'Conversation agent is missing');
-    return a;
-  };
   const idleMs = (s: AppSettings) => Math.max(1, s.idleMinutes) * 60_000;
 
-  async function sendMessage(req: IncomingMessage, res: ServerResponse, conversationId: string) {
-    const conv = store.getConversation(conversationId);
-    if (!conv) throw new HttpError(404, 'Conversation not found');
+  const getAgentOr404 = (id: string) => {
+    const a = store.getAgent(id);
+    if (!a) throw new HttpError(404, 'Agent not found');
+    return a;
+  };
+
+  /** Keep Claude ready for this agent: resume its session, or park a spare if it has none yet. */
+  const warmAgent = (agent: Agent) => {
+    const s = store.getSettings();
+    const thread = store.threadFor(agent.id);
+    if (thread.sdkSessionId) bridge.warm({ conversationId: thread.id, sessionId: thread.sdkSessionId, agent, keepWarm: s.keepWarm, idleMs: idleMs(s) });
+    else bridge.warmSpare(agent, s.keepWarm);
+  };
+
+  /** Used when Claude has lost an agent's session: replay the recent part of the thread as context. */
+  function recapPrompt(conversationId: string, text: string, excludeId: string) {
+    const recent = store.pageMessages(conversationId, { limit: 21 }).messages.filter((m) => m.id !== excludeId && m.content);
+    let recap = recent.map((m) => `${m.role === 'user' ? 'User' : 'You'}: ${m.content}`).join('\n\n');
+    if (recap.length > 8000) recap = `…${recap.slice(-8000)}`;
+    if (!recap) return text;
+    return `(Our earlier conversation could not be restored. Here are the most recent messages for context.)\n\n${recap}\n\n(New message:)\n${text}`;
+  }
+
+  async function sendMessage(req: IncomingMessage, res: ServerResponse, agent: Agent) {
     const body = await readBody(req);
     const text = str(body.text, 'text').trim();
     if (!text) throw new HttpError(400, 'text is empty');
-    if (running.has(conv.id)) throw new HttpError(409, 'Claude is still answering in this conversation');
-    running.add(conv.id);
+    if (running.has(agent.id)) throw new HttpError(409, `${agent.name} is still answering`);
+    running.add(agent.id);
     try {
-      await streamTurn(res, conv.id, text);
+      await streamTurn(res, agent, text);
     } finally {
-      running.delete(conv.id);
-      // Park a fresh spare for the next new chat.
-      const a = store.getAgent(conv.agentId);
-      if (a) bridge.warmSpare(a, store.getSettings().keepWarm);
+      running.delete(agent.id);
     }
   }
 
-  async function streamTurn(res: ServerResponse, conversationId: string, text: string) {
-    const conv = store.getConversation(conversationId);
-    if (!conv) throw new HttpError(404, 'Conversation not found');
+  async function streamTurn(res: ServerResponse, agent: Agent, text: string) {
+    const thread = store.threadFor(agent.id);
     const settings = store.getSettings();
-    const agent = agentFor(conv.agentId);
-    const isFirst = store.listMessages(conv.id).length === 0;
-    const userMsg = store.addMessage({ conversationId: conv.id, role: 'user', content: text });
-    if (isFirst && conv.title === 'New chat') store.renameConversation(conv.id, text.replace(/\s+/g, ' ').slice(0, 60));
+    const userMsg = store.addMessage({ conversationId: thread.id, role: 'user', content: text });
 
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
@@ -120,18 +129,21 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server {
     const send = (event: string, data: unknown) => {
       if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
-    send('start', { userMessage: userMsg, conversation: store.getConversation(conv.id) });
+    send('start', { userMessage: userMsg });
 
     try {
-      const result = await bridge.runTurn(
-        { conversationId: conv.id, sessionId: conv.sdkSessionId, agent, prompt: text, keepWarm: settings.keepWarm, idleMs: idleMs(settings) },
-        (e: TurnEvent) => send(e.type, e),
-      );
-      if (result.sessionId && result.sessionId !== conv.sdkSessionId) store.setSessionId(conv.id, result.sessionId);
+      const turn = { conversationId: thread.id, agent, keepWarm: settings.keepWarm, idleMs: idleMs(settings) };
+      const onEvent = (e: TurnEvent) => send(e.type, e);
+      let result = await bridge.runTurn({ ...turn, sessionId: thread.sdkSessionId, prompt: text }, onEvent);
+      if (result.error?.code === 'session_missing') {
+        store.setSessionId(thread.id, null);
+        result = await bridge.runTurn({ ...turn, sessionId: null, prompt: recapPrompt(thread.id, text, userMsg.id) }, onEvent);
+      }
+      if (result.sessionId && result.sessionId !== store.getConversation(thread.id)?.sdkSessionId) store.setSessionId(thread.id, result.sessionId);
       const assistant =
         result.text || result.error
           ? store.addMessage({
-              conversationId: conv.id,
+              conversationId: thread.id,
               role: 'assistant',
               content: result.text,
               tools: result.tools,
@@ -190,68 +202,58 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server {
           patch.theme = b.theme as AppSettings['theme'];
         }
         const s = store.updateSettings(patch);
-        const general = store.listAgents()[0];
-        if (general) bridge.warmSpare(general, s.keepWarm);
+        if (!s.keepWarm) for (const a of store.listAgents()) bridge.warmSpare(a, false);
+        else if (patch.keepWarm) for (const a of store.listAgents()) warmAgent(a);
         return json(res, 200, s);
       }
     }
 
     if (resource === 'agents') {
-      if (!id && method === 'GET') return json(res, 200, store.listAgents());
-      if (id && method === 'PATCH') {
-        const b = await readBody(req);
-        const patch: Parameters<Store['updateAgent']>[1] = {};
-        if (b.name !== undefined) patch.name = str(b.name, 'name', 100).trim() || 'Agent';
-        if (b.icon !== undefined) patch.icon = str(b.icon, 'icon', 8);
-        if (b.instructions !== undefined) patch.instructions = str(b.instructions, 'instructions', 20_000);
-        if (b.model !== undefined) patch.model = str(b.model, 'model', 100);
-        if (b.effort !== undefined) {
-          if (!EFFORTS.includes(b.effort as never)) throw new HttpError(400, 'Invalid effort');
-          patch.effort = b.effort as (typeof EFFORTS)[number];
-        }
-        const a = store.updateAgent(id, patch);
-        if (!a) throw new HttpError(404, 'Agent not found');
-        return json(res, 200, a);
-      }
-    }
-
-    if (resource === 'conversations') {
       if (!id) {
-        if (method === 'GET') return json(res, 200, store.listConversations());
-        if (method === 'POST') {
-          const b = await readBody(req);
-          const conv = store.createConversation({
-            title: b.title === undefined ? undefined : str(b.title, 'title', 200),
-            agentId: b.agentId === undefined ? undefined : str(b.agentId, 'agentId', 100),
-          });
-          bridge.warmSpare(agentFor(conv.agentId), store.getSettings().keepWarm);
-          return json(res, 201, conv);
+        if (method === 'GET') {
+          return json(
+            res,
+            200,
+            store.listAgents().map((a) => {
+              const last = store.pageMessages(store.threadFor(a.id).id, { limit: 1 }).messages[0];
+              return { ...a, lastMessage: last ? { role: last.role, content: last.content.slice(0, 200), createdAt: last.createdAt } : null };
+            }),
+          );
         }
       } else {
-        const conv = store.getConversation(id);
-        if (!conv) throw new HttpError(404, 'Conversation not found');
-        if (!sub) {
-          if (method === 'GET') return json(res, 200, conv);
-          if (method === 'PATCH') {
-            const b = await readBody(req);
-            return json(res, 200, store.renameConversation(id, str(b.title, 'title', 200)));
+        const agent = getAgentOr404(id);
+        if (!sub && method === 'PATCH') {
+          const b = await readBody(req);
+          const patch: Parameters<Store['updateAgent']>[1] = {};
+          if (b.name !== undefined) patch.name = str(b.name, 'name', 100).trim() || 'Agent';
+          if (b.icon !== undefined) patch.icon = str(b.icon, 'icon', 8);
+          if (b.instructions !== undefined) patch.instructions = str(b.instructions, 'instructions', 20_000);
+          if (b.model !== undefined) patch.model = str(b.model, 'model', 100);
+          if (b.effort !== undefined) {
+            if (!EFFORTS.includes(b.effort as never)) throw new HttpError(400, 'Invalid effort');
+            patch.effort = b.effort as (typeof EFFORTS)[number];
           }
+          return json(res, 200, store.updateAgent(id, patch));
+        }
+        if (sub === 'messages') {
+          const thread = store.threadFor(agent.id);
+          if (method === 'GET') {
+            const limit = Number(url.searchParams.get('limit') ?? 50);
+            return json(res, 200, store.pageMessages(thread.id, { limit: Number.isFinite(limit) ? limit : 50, before: url.searchParams.get('before') ?? undefined }));
+          }
+          if (method === 'POST') return sendMessage(req, res, agent);
           if (method === 'DELETE') {
-            bridge.forget(id);
-            store.deleteConversation(id);
+            if (running.has(agent.id)) throw new HttpError(409, `${agent.name} is still answering`);
+            bridge.forget(thread.id);
+            store.clearThread(agent.id);
+            warmAgent(agent);
             res.writeHead(204).end();
             return;
           }
         }
-        if (sub === 'messages') {
-          if (method === 'GET') return json(res, 200, store.listMessages(id));
-          if (method === 'POST') return sendMessage(req, res, id);
-        }
-        if (sub === 'stop' && method === 'POST') return json(res, 200, { stopped: await bridge.interrupt(id) });
+        if (sub === 'stop' && method === 'POST') return json(res, 200, { stopped: await bridge.interrupt(store.threadFor(agent.id).id) });
         if (sub === 'warm' && method === 'POST') {
-          const s = store.getSettings();
-          bridge.warm({ conversationId: id, sessionId: conv.sdkSessionId, agent: agentFor(conv.agentId), keepWarm: s.keepWarm, idleMs: idleMs(s) });
-          if (!conv.sdkSessionId) bridge.warmSpare(agentFor(conv.agentId), s.keepWarm);
+          warmAgent(agent);
           return json(res, 200, { ok: true });
         }
       }
@@ -301,7 +303,7 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server {
     res.end(file);
   }
 
-  return createServer((req, res) => {
+  const server = createServer((req, res) => {
     route(req, res).catch((e: unknown) => {
       const status = e instanceof HttpError ? e.status : 500;
       if (status === 500) console.error(e);
@@ -309,4 +311,5 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server {
       else res.end();
     });
   });
+  return Object.assign(server, { warmAgent });
 }

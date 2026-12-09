@@ -13,9 +13,10 @@ const bridge = new SdkBridge({ workspaceDir: config.workspaceDir });
 const server = createApp({ store, bridge, webDist: config.webDist });
 
 server.listen(config.port, config.host, () => {
-  console.log(`Personal Agent is running at http://${config.host}:${config.port}`);
+  console.log(`maiy is running at http://${config.host}:${config.port}`);
+  // Get Claude ready for General so the first reply is quick.
   const general = store.listAgents()[0];
-  if (general) bridge.warmSpare(general, store.getSettings().keepWarm);
+  if (general && store.getSettings().keepWarm) server.warmAgent(general);
 });
 
 let stopping = false;

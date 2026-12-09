@@ -29,7 +29,7 @@ export interface TurnRequest {
   idleMs: number;
 }
 
-export type AgentErrorCode = 'not_signed_in' | 'usage_limit' | 'overloaded' | 'interrupted' | 'unknown';
+export type AgentErrorCode = 'not_signed_in' | 'usage_limit' | 'overloaded' | 'interrupted' | 'session_missing' | 'unknown';
 
 export interface TurnResult {
   sessionId: string | null;
@@ -68,6 +68,7 @@ export const ERROR_MESSAGES: Record<AgentErrorCode, string> = {
   usage_limit: 'You’ve reached your Claude plan’s usage limit for now. It resets automatically; try again later.',
   overloaded: 'Claude is busy right now. Wait a moment and try again.',
   interrupted: 'Stopped.',
+  session_missing: 'Claude could not restore this conversation.',
   unknown: 'Something went wrong talking to Claude.',
 };
 
@@ -84,6 +85,7 @@ export function classifyError(text: string | undefined, sdkCode?: string): Agent
     return 'usage_limit';
   }
   if (sdkCode === 'overloaded' || /overloaded|529/.test(t)) return 'overloaded';
+  if (/no conversation found with session id/.test(t)) return 'session_missing';
   return 'unknown';
 }
 

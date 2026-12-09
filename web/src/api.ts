@@ -1,7 +1,16 @@
 export interface ToolUse { id: string; name: string; detail?: string }
 export interface Message { id: string; conversationId: string; role: 'user' | 'assistant'; content: string; tools: ToolUse[]; error: string | null; createdAt: number }
-export interface Conversation { id: string; agentId: string; title: string; sdkSessionId: string | null; createdAt: number; updatedAt: number }
-export interface Agent { id: string; name: string; icon: string; instructions: string; allowedTools: string[]; model: string; effort: string }
+export interface Agent {
+  id: string;
+  name: string;
+  icon: string;
+  instructions: string;
+  allowedTools: string[];
+  model: string;
+  effort: string;
+  lastMessage?: { role: 'user' | 'assistant'; content: string; createdAt: number } | null;
+}
+export interface Page { messages: Message[]; hasMore: boolean }
 export interface Settings { keepWarm: boolean; idleMinutes: number; theme: 'system' | 'light' | 'dark' }
 export interface Status {
   auth: { signedIn: boolean | null; method?: string; email?: string; subscription?: string; detail?: string };
@@ -25,13 +34,10 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
 export const api = {
   status: (refresh = false) => req<Status>('GET', refresh ? '/status?refresh=1' : '/status'),
   meta: () => req<Meta>('GET', '/meta'),
-  conversations: () => req<Conversation[]>('GET', '/conversations'),
-  createConversation: () => req<Conversation>('POST', '/conversations', {}),
-  renameConversation: (id: string, title: string) => req<Conversation>('PATCH', `/conversations/${id}`, { title }),
-  deleteConversation: (id: string) => req<void>('DELETE', `/conversations/${id}`),
-  messages: (id: string) => req<Message[]>('GET', `/conversations/${id}/messages`),
-  stop: (id: string) => req<{ stopped: boolean }>('POST', `/conversations/${id}/stop`, {}),
-  warm: (id: string) => req<{ ok: boolean }>('POST', `/conversations/${id}/warm`, {}),
+  messages: (agentId: string, before?: string) => req<Page>('GET', `/agents/${agentId}/messages?limit=40${before ? `&before=${before}` : ''}`),
+  clearHistory: (agentId: string) => req<void>('DELETE', `/agents/${agentId}/messages`),
+  stop: (agentId: string) => req<{ stopped: boolean }>('POST', `/agents/${agentId}/stop`, {}),
+  warm: (agentId: string) => req<{ ok: boolean }>('POST', `/agents/${agentId}/warm`, {}),
   agents: () => req<Agent[]>('GET', '/agents'),
   updateAgent: (id: string, patch: Partial<Agent>) => req<Agent>('PATCH', `/agents/${id}`, patch),
   settings: () => req<Settings>('GET', '/settings'),
@@ -39,15 +45,15 @@ export const api = {
 };
 
 export type StreamEvent =
-  | { event: 'start'; data: { userMessage: Message; conversation: Conversation } }
+  | { event: 'start'; data: { userMessage: Message } }
   | { event: 'text'; data: { delta: string } }
   | { event: 'tool'; data: { status: 'start' | 'end'; tool: ToolUse } }
   | { event: 'error'; data: { code: string; message: string } }
   | { event: 'done'; data: { message: Message | null; timing?: { firstTokenMs?: number; totalMs: number; warm: string } } };
 
 /** POST a message and read the server-sent events from the response body. */
-export async function sendMessage(conversationId: string, text: string, onEvent: (e: StreamEvent) => void) {
-  const r = await fetch(`/api/conversations/${conversationId}/messages`, {
+export async function sendMessage(agentId: string, text: string, onEvent: (e: StreamEvent) => void) {
+  const r = await fetch(`/api/agents/${agentId}/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ text }),
