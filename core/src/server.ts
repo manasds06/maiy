@@ -21,8 +21,6 @@ export interface AppDeps {
   extractDelayMs?: number;
   /** Mac notifications; omitted = none. */
   notify?: Notifier;
-  /** Run background jobs on a timer (the real app); tests call jobs.tick() themselves. */
-  startJobs?: boolean;
 }
 
 const INCOGNITO = 'incognito';
@@ -109,7 +107,7 @@ const memoryText = (v: unknown, field = 'content') => {
   return t;
 };
 
-export function createApp({ store, bridge, webDist, extract, extractDelayMs, notify, startJobs }: AppDeps): Server & {
+export function createApp({ store, bridge, webDist, extract, extractDelayMs, notify }: AppDeps): Server & {
   warmAgent: (a: Agent) => void;
   scheduler?: MemoryScheduler;
   jobs: Jobs;
@@ -137,7 +135,8 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs, not
 
   const taskStore = new TaskStore(store);
   const jobs = new Jobs({ store, tasks: taskStore, bridge, notify: notify ?? (() => {}), emit: (e, d) => broadcast(e, d) });
-  if (startJobs) jobs.start();
+  // Background jobs start only once this process owns the port (index.ts), so a second copy of
+  // maiy that fails to start never touches the first one's tasks or sends duplicate reminders.
 
   /** Memory tools for one turn of one agent; changes are collected for the reply's notes. */
   const memoryTools = (agent: Agent, collected: MemoryNote[], send: SseSend): MemoryTools => {
@@ -407,7 +406,10 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs, not
           }
           patch.briefs = { morning: v.morning as string | null, evening: v.evening as string | null };
         }
-        if (b.nudges !== undefined) patch.nudges = Boolean(b.nudges);
+        if (b.nudges !== undefined) {
+          if (typeof b.nudges !== 'boolean') throw new HttpError(400, 'nudges must be true or false');
+          patch.nudges = b.nudges;
+        }
         const s = store.updateSettings(patch);
         if (!s.keepWarm) for (const a of store.listAgents()) bridge.warmSpare(a, false);
         else if (patch.keepWarm) for (const a of store.listAgents()) warmAgent(a);

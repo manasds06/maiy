@@ -11,6 +11,7 @@ export function notifyArgs(title: string, body: string): string[] {
     'display notification (item 2 of argv) with title "maiy" subtitle (item 1 of argv)',
     '-e',
     'end run',
+    '--', // everything after is text, even if it starts with a dash
     title.slice(0, 120),
     body.slice(0, 400),
   ];

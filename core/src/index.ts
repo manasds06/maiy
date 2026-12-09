@@ -12,10 +12,16 @@ if (process.env.ANTHROPIC_API_KEY) {
 
 const store = new Store(join(config.dataDir, 'personal-agent.db'));
 const bridge = new SdkBridge({ workspaceDir: config.workspaceDir });
-const server = createApp({ store, bridge, webDist: config.webDist, extract: sdkExtractor, notify: macNotifier, startJobs: true });
+const server = createApp({ store, bridge, webDist: config.webDist, extract: sdkExtractor, notify: macNotifier });
+
+server.on('error', (e: NodeJS.ErrnoException) => {
+  console.error(e.code === 'EADDRINUSE' ? `maiy is already running on port ${config.port} (in the background or another Terminal).` : e.message);
+  process.exit(1);
+});
 
 server.listen(config.port, config.host, () => {
   console.log(`maiy is running at http://${config.host}:${config.port}`);
+  server.jobs.start();
   // Get Claude ready for General so the first reply is quick.
   const general = store.listAgents()[0];
   if (general && store.getSettings().keepWarm) server.warmAgent(general);

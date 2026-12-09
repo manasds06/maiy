@@ -39,7 +39,7 @@ export function parseCron(expr: string): Cron | null {
   const weekdays = field(wd, 0, 7);
   if (!minutes || !hours || !days || !months || !weekdays) return null;
   if (weekdays.has(7)) weekdays.add(0);
-  return { minutes, hours, days, months, weekdays, dayRestricted: d !== '*', weekdayRestricted: wd !== '*' };
+  return { minutes, hours, days, months, weekdays, dayRestricted: !d.startsWith('*'), weekdayRestricted: !wd.startsWith('*') };
 }
 
 function dayMatches(c: Cron, t: Date) {
@@ -51,9 +51,9 @@ function dayMatches(c: Cron, t: Date) {
 
 /** The first matching minute strictly after `after`. Searches up to about 5 years ahead. */
 export function nextRun(c: Cron, after: Date): Date {
-  const t = new Date(after);
-  t.setSeconds(0, 0);
-  t.setMinutes(t.getMinutes() + 1);
+  // Minutes and hours are stepped in absolute time, so the repeated hour when clocks fall back
+  // can't send the search backwards; only whole-day and month jumps use local calendar setters.
+  let t = new Date(Math.floor(after.getTime() / 60_000) * 60_000 + 60_000);
   const limit = after.getTime() + 5 * 366 * 86_400_000;
   while (t.getTime() <= limit) {
     if (!c.months.has(t.getMonth() + 1)) {
@@ -67,11 +67,11 @@ export function nextRun(c: Cron, after: Date): Date {
       continue;
     }
     if (!c.hours.has(t.getHours())) {
-      t.setHours(t.getHours() + 1, 0, 0, 0);
+      t = new Date(t.getTime() + (60 - t.getMinutes()) * 60_000);
       continue;
     }
-    if (!c.minutes.has(t.getMinutes())) {
-      t.setMinutes(t.getMinutes() + 1, 0, 0);
+    if (!c.minutes.has(t.getMinutes()) || t.getTime() <= after.getTime()) {
+      t = new Date(t.getTime() + 60_000);
       continue;
     }
     return t;

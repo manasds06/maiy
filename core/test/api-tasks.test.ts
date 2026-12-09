@@ -51,6 +51,10 @@ describe('tasks API', () => {
     expect(notes).toContainEqual(['Task done: Flights', 'Task done.']);
   });
 
+  it('does not run background jobs until asked to (after the port is ours)', () => {
+    expect(app.jobs.started).toBe(false);
+  });
+
   it('incognito gets no task tools', async () => {
     await call('POST', '/api/incognito/messages', { text: 'psst', fresh: true });
     expect(bridge.calls.at(-1)!.tasks).toBeUndefined();
@@ -98,5 +102,6 @@ describe('tasks API', () => {
     });
     expect((await call('PATCH', '/api/settings', { briefs: { morning: '25:00', evening: null } })).status).toBe(400);
     expect((await call('PATCH', '/api/settings', { briefs: 'soon' })).status).toBe(400);
+    expect((await call('PATCH', '/api/settings', { nudges: 'false' })).status).toBe(400);
   });
 });

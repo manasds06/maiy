@@ -38,4 +38,21 @@ describe('cron', () => {
   it('day-of-month and weekday both set means either (standard cron)', () => {
     expect(next('0 9 1 * 1', '2026-12-09T00:00:00')).toBe('2026-12-14 09:00'); // Monday before the 1st
   });
+
+  it('always moves forward, even in the repeated hour when clocks fall back', () => {
+    const c = parseCron('*/15 * * * *')!;
+    // Scan every minute of the fall-back night in this machine's zone: each next run is after its start.
+    for (let t = new Date(2026, 10, 1, 0, 0).getTime(); t < new Date(2026, 10, 1, 4, 0).getTime(); t += 60_000) {
+      expect(nextRun(c, new Date(t)).getTime()).toBeGreaterThan(t);
+    }
+    const every = parseCron('* * * * *')!;
+    for (let t = new Date(2026, 10, 1, 0, 30).getTime(); t < new Date(2026, 10, 1, 3, 0).getTime(); t += 60_000) {
+      expect(nextRun(every, new Date(t + 7000)).getTime()).toBeGreaterThan(t + 7000);
+    }
+  });
+
+  it('a stepped day field like */2 is not a day restriction', () => {
+    expect(parseCron('0 9 */2 * 1')!.dayRestricted).toBe(false);
+  });
 });
+

@@ -455,7 +455,7 @@ export class SdkBridge implements AgentBridge {
         options: {
           cwd: this.workspace,
           model: req.agent.model,
-          settings: { effortLevel: req.agent.effort } as never,
+          settings: { effortLevel: req.agent.effort, ...abilityOptions(req.agent.allowedTools, this.workspace).settings } as never,
           appendSystemPrompt: agentSystemPrompt(req.agent, this.workspace, req.memory.entries),
         },
       });

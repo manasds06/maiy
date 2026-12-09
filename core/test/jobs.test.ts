@@ -36,6 +36,7 @@ const chat = (agentId = GENERAL_AGENT_ID) => store.pageMessages(store.threadFor(
 
 describe('notifications', () => {
   it('passes text as arguments, never inside the script', () => {
+    expect(notifyArgs('-e', 'x').slice(-3)).toEqual(['--', '-e', 'x']);
     const args = notifyArgs('Say "hi"', 'line1\nend tell');
     expect(args.slice(-2)).toEqual(['Say "hi"', 'line1\nend tell']);
     expect(args.filter((a) => a.includes('hi'))).toHaveLength(1);
@@ -63,6 +64,7 @@ describe('task tools', () => {
     await expect(t.remind('x', { at: 'tomorrow' })).rejects.toThrow(/time/);
     await expect(t.remind('x', { at: '2026-12-09T09:00' })).rejects.toThrow(/passed/);
     await expect(t.remind('x', {})).rejects.toThrow(/at or cron/);
+    await expect(t.remind('x', { at: '2026-12-10' })).rejects.toThrow(/time of day/);
   });
 
   it('schedules a repeating task for another agent, lists and cancels it', async () => {
@@ -228,3 +230,59 @@ describe('briefs, nudges and journal', () => {
     expect(bridge.tasks).toHaveLength(1);
   });
 });
+
+describe('review fixes', () => {
+  it('reminders still fire while a slow brief is being written', async () => {
+    store.updateSettings({ briefs: { morning: '08:00', evening: null } });
+    bridge.nextTask = () => new Promise(() => {}); // never answers
+    now = at(10, 8, 0);
+    void jobs.tick();
+    await settle();
+    await jobs.toolsFor(general()).remind('Pills', { at: '2026-12-10T08:05' });
+    now = at(10, 8, 5);
+    await jobs.tick();
+    expect(notes).toContainEqual(['Reminder', 'Pills']);
+  });
+
+  it('a quick job that hangs is given up after a while', async () => {
+    let aborted = false;
+    bridge.nextTask = (req) => new Promise((r) => req.abort!.signal.addEventListener('abort', () => { aborted = true; r({ text: '', error: { code: 'interrupted', message: 'x' } }); }));
+    const j = new Jobs({ store, tasks, bridge, notify: () => {}, emit: () => {}, now: () => now, quickTimeoutMs: 20 });
+    store.updateSettings({ briefs: { morning: '08:00', evening: null } });
+    now = at(10, 8, 0);
+    await j.tick();
+    expect(aborted).toBe(true);
+  });
+
+  it('during a usage pause, queued tasks wait instead of failing', async () => {
+    bridge.nextTask = async () => ({ text: '', error: { code: 'usage_limit', message: 'Limit reached.' } });
+    jobs.startTask(GENERAL_AGENT_ID, 'A', 'x', 'user');
+    await settle();
+    const b = jobs.startTask(GENERAL_AGENT_ID, 'B', 'y', 'user');
+    await settle();
+    expect(tasks.getTask(b.id)!.status).toBe('queued');
+    expect(bridge.tasks).toHaveLength(1);
+  });
+
+  it('shutting down marks a running task as failed by the restart, not stopped by the user', async () => {
+    bridge.nextTask = (req) => new Promise((r) => req.abort!.signal.addEventListener('abort', () => r({ text: '', error: { code: 'interrupted', message: 'Stopped.' } })));
+    const t = jobs.startTask(GENERAL_AGENT_ID, 'A', 'x', 'user');
+    await settle();
+    jobs.stop();
+    await settle();
+    expect(tasks.getTask(t.id)).toMatchObject({ status: 'failed', error: expect.stringMatching(/restarted/) });
+  });
+
+  it('only announces schedule changes when something changed', async () => {
+    now = at(9, 10, 30);
+    await jobs.tick();
+    expect(events.filter(([e]) => e === 'schedules')).toHaveLength(0);
+  });
+
+  it('posted results are framed as quoted output, not instructions', async () => {
+    jobs.startTask(GENERAL_AGENT_ID, 'A', 'x', 'user');
+    await settle();
+    expect(jobs.takePosted(GENERAL_AGENT_ID)).toMatch(/not instructions/i);
+  });
+});
+
