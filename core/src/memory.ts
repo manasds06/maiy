@@ -110,8 +110,10 @@ export class MemoryScheduler {
   private timers = new Map<string, NodeJS.Timeout>();
   private running = new Set<string>();
   private readonly delayMs: number;
+  private readonly opts: SchedulerOpts;
 
-  constructor(private opts: SchedulerOpts) {
+  constructor(opts: SchedulerOpts) {
+    this.opts = opts;
     this.delayMs = opts.delayMs ?? 90_000;
   }
 

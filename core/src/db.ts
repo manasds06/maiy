@@ -491,8 +491,8 @@ export class Store {
     return r ? { ...toNote(r), messageId: (r.message_id as string | null) ?? null } : undefined;
   }
 
-  addMessage(m: Omit<Message, 'id' | 'createdAt' | 'tools' | 'error'> & Partial<Pick<Message, 'tools' | 'error'>>): Message {
-    const msg: Message = { id: randomUUID(), createdAt: Date.now(), tools: [], error: null, ...m };
+  addMessage(m: Omit<Message, 'id' | 'createdAt' | 'tools' | 'error' | 'memory'> & Partial<Pick<Message, 'tools' | 'error'>>): Message {
+    const msg: Message = { id: randomUUID(), createdAt: Date.now(), tools: [], error: null, memory: [], ...m };
     this.db
       .prepare('INSERT INTO messages (id, conversation_id, role, content, tools, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run(msg.id, msg.conversationId, msg.role, msg.content, JSON.stringify(msg.tools), msg.error, msg.createdAt);
