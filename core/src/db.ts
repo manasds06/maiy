@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { migrateTasks } from './db-tasks.ts';
 import { DEFAULT_MODEL, PHASE1_TOOLS, type Effort } from './config.ts';
 
 export interface Agent {
@@ -79,9 +80,19 @@ export interface AppSettings {
   /** Minutes an idle conversation keeps its Claude process alive for fast follow-ups. */
   idleMinutes: number;
   theme: 'system' | 'light' | 'dark';
+  /** Local times ("HH:MM") for the morning and evening briefs, or null for off. */
+  briefs: { morning: string | null; evening: string | null };
+  /** Deadline and follow-up nudges. */
+  nudges: boolean;
 }
 
-export const DEFAULT_SETTINGS: AppSettings = { keepWarm: true, idleMinutes: 5, theme: 'system' };
+export const DEFAULT_SETTINGS: AppSettings = {
+  keepWarm: true,
+  idleMinutes: 5,
+  theme: 'system',
+  briefs: { morning: '08:00', evening: '21:00' },
+  nudges: true,
+};
 
 export const GENERAL_AGENT_ID = 'general';
 const GENERAL_INSTRUCTIONS =
@@ -255,6 +266,7 @@ export class Store {
     `);
     if (startVersion < 1) this.migrateToV1();
     if (startVersion < 2) this.migrateToV2();
+    if (startVersion < 3) migrateTasks(this.db);
     this.db.exec('CREATE TABLE IF NOT EXISTS memory_deleted (content TEXT NOT NULL, created_at INTEGER NOT NULL)');
     const now = Date.now();
     this.db
