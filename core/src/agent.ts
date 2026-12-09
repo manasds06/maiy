@@ -55,7 +55,8 @@ export interface AgentBridge {
   warmSpare(agent: Agent, enabled: boolean): void;
   interrupt(conversationId: string): Promise<boolean>;
   forget(conversationId: string): void;
-  status(): Promise<AuthStatus>;
+  /** Sign-in state. `refresh` re-asks Claude Code instead of using the cached or last-error value. */
+  status(refresh?: boolean): Promise<AuthStatus>;
   stats(): { liveSessions: number; spare: 'none' | 'starting' | 'ready' };
   shutdown(): Promise<void>;
 }
@@ -72,7 +73,11 @@ export const ERROR_MESSAGES: Record<AgentErrorCode, string> = {
 
 export function classifyError(text: string | undefined, sdkCode?: string): AgentErrorCode {
   const t = (text ?? '').toLowerCase();
-  if (sdkCode === 'authentication_failed' || sdkCode === 'oauth_org_not_allowed' || /auth(entication)?|log ?in|sign ?in|not logged|oauth|credential/.test(t)) {
+  if (
+    sdkCode === 'authentication_failed' ||
+    sdkCode === 'oauth_org_not_allowed' ||
+    /failed to authenticate|authentication (failed|error)|not logged in|please run \/login|claude auth login|invalid api key|oauth token (has )?(expired|revoked|is invalid)|login (has )?expired|reached its time limit/.test(t)
+  ) {
     return 'not_signed_in';
   }
   if (sdkCode === 'rate_limit' || sdkCode === 'billing_error' || /usage limit|rate limit|limit reached|hit your limit|out of (usage|credits)/.test(t)) {
@@ -160,8 +165,11 @@ export class SdkBridge implements AgentBridge {
   private statusCache?: { at: number; value: AuthStatus };
   private readonly workspace: string;
 
-  constructor(opts: { workspaceDir: string }) {
+  private readonly readAuth: () => Promise<AuthStatus>;
+
+  constructor(opts: { workspaceDir: string; readAuth?: () => Promise<AuthStatus> }) {
     this.workspace = opts.workspaceDir;
+    this.readAuth = opts.readAuth ?? readCliAuthStatus;
     mkdirSync(this.workspace, { recursive: true });
   }
 
@@ -255,8 +263,11 @@ export class SdkBridge implements AgentBridge {
           appendSystemPrompt: req.agent.instructions,
         },
       });
-      const claimed = await proc.claimed.catch((e: Error) => (e.message.startsWith('option_not_applied') ? null : e));
+      // Any refusal, including option_not_applied (the model or effort was not taken), means this
+      // process would not run as the agent asks: drop it and start normally instead.
+      const claimed = await proc.claimed.catch((e: Error) => e);
       if (claimed instanceof Error) {
+        q.close();
         proc.close();
         return undefined;
       }
@@ -265,7 +276,7 @@ export class SdkBridge implements AgentBridge {
         q,
         inbox,
         it: q[Symbol.asyncIterator](),
-        sessionId: claimed?.sessionId ?? null,
+        sessionId: claimed.sessionId ?? null,
         busy: false,
         origin: 'spare',
         turns: 0,
@@ -287,6 +298,7 @@ export class SdkBridge implements AgentBridge {
 
   private armIdle(conversationId: string, l: Live, idleMs: number) {
     clearTimeout(l.timer);
+    if (l.busy) return; // re-armed when the turn ends
     l.timer = setTimeout(() => this.close(conversationId), idleMs);
     l.timer.unref();
   }
@@ -345,6 +357,7 @@ export class SdkBridge implements AgentBridge {
         const { value: m, done } = await l.it.next();
         if (done) {
           errorText ??= 'The Claude process ended unexpectedly.';
+          sdkError ??= 'unknown';
           break;
         }
         if ('session_id' in m && typeof m.session_id === 'string' && m.session_id) sessionId = m.session_id;
@@ -429,10 +442,14 @@ export class SdkBridge implements AgentBridge {
     this.close(conversationId);
   }
 
-  async status(): Promise<AuthStatus> {
+  async status(refresh = false): Promise<AuthStatus> {
+    if (refresh) {
+      this.authOverride = undefined;
+      this.statusCache = undefined;
+    }
     if (this.authOverride) return this.authOverride;
     if (this.statusCache && Date.now() - this.statusCache.at < 30_000) return this.statusCache.value;
-    const value = await readCliAuthStatus();
+    const value = await this.readAuth();
     this.statusCache = { at: Date.now(), value };
     return value;
   }

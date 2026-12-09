@@ -22,7 +22,12 @@ DOMPurify.addHook('afterSanitizeAttributes', (node) => {
 
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   const ref = useRef<HTMLDivElement>(null);
-  const html = DOMPurify.sanitize(marked.parse(text, { async: false }) as string, { ADD_ATTR: ['target'] });
+  const html = DOMPurify.sanitize(marked.parse(text, { async: false }) as string, {
+    ADD_ATTR: ['target'],
+    // No images, forms or embeds: an image URL in a reply could leak chat text to another site
+    // (for example if a web page tricked the model into writing one).
+    FORBID_TAGS: ['img', 'picture', 'source', 'video', 'audio', 'iframe', 'object', 'embed', 'form', 'input', 'style'],
+  });
 
   useEffect(() => {
     const el = ref.current;

@@ -23,7 +23,7 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
 }
 
 export const api = {
-  status: () => req<Status>('GET', '/status'),
+  status: (refresh = false) => req<Status>('GET', refresh ? '/status?refresh=1' : '/status'),
   meta: () => req<Meta>('GET', '/meta'),
   conversations: () => req<Conversation[]>('GET', '/conversations'),
   createConversation: () => req<Conversation>('POST', '/conversations', {}),

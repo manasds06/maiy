@@ -146,6 +146,20 @@ describe('API', () => {
     }
   });
 
+  it('does not leave a conversation stuck as busy when saving the message fails', async () => {
+    const { body: conv } = await call('POST', '/api/conversations', {});
+    const orig = store.addMessage.bind(store);
+    store.addMessage = () => {
+      throw new Error('disk full');
+    };
+    try {
+      expect((await call('POST', `/api/conversations/${conv.id}/messages`, { text: 'one' })).status).toBe(500);
+    } finally {
+      store.addMessage = orig;
+    }
+    expect((await call('POST', `/api/conversations/${conv.id}/messages`, { text: 'two' })).status).toBe(200);
+  });
+
   it('validates input', async () => {
     const { body: conv } = await call('POST', '/api/conversations', {});
     expect((await call('POST', `/api/conversations/${conv.id}/messages`, { text: '   ' })).status).toBe(400);

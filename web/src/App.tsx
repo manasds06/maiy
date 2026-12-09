@@ -34,11 +34,14 @@ export function App() {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const warmedRef = useRef<string | null>(null);
   const stickRef = useRef(true);
+  const activeIdRef = useRef<string | null>(null);
+  const justCreatedRef = useRef<string | null>(null);
 
   useTheme(settings?.theme);
 
   const refreshConversations = useCallback(() => api.conversations().then(setConversations), []);
-  const refreshStatus = useCallback(() => api.status().then(setStatus).catch(() => setStatus(null)), []);
+  const refreshStatus = useCallback((refresh = false) => api.status(refresh).then(setStatus).catch(() => setStatus(null)), []);
+  const recheckStatus = useCallback(() => refreshStatus(true), [refreshStatus]);
 
   useEffect(() => {
     refreshConversations();
@@ -47,6 +50,12 @@ export function App() {
   }, [refreshConversations, refreshStatus]);
 
   useEffect(() => {
+    activeIdRef.current = activeId;
+    // A chat that send() just created is already showing the message being sent: don't reset it.
+    if (activeId && justCreatedRef.current === activeId) {
+      justCreatedRef.current = null;
+      return;
+    }
     setStreamError(null);
     setDraft(null);
     warmedRef.current = null;
@@ -77,8 +86,9 @@ export function App() {
     }
   };
 
-  const newChat = async () => {
+  const newChat = async (fromSend = false) => {
     const c = await api.createConversation();
+    if (fromSend) justCreatedRef.current = c.id;
     setConversations((cs) => [c, ...cs]);
     setActiveId(c.id);
     setView('chat');
@@ -91,7 +101,8 @@ export function App() {
     const text = input.trim();
     if (!text || busy) return;
     let convId = activeId;
-    if (!convId) convId = (await newChat()).id;
+    if (!convId) convId = (await newChat(true)).id;
+    const isActive = () => activeIdRef.current === convId;
     setInput('');
     setStreamError(null);
     stickRef.current = true;
@@ -100,9 +111,11 @@ export function App() {
     setDraft({ text: '', tools: [] });
     try {
       await sendMessage(convId, text, (e) => {
+        if (e.event === 'start') setConversations((cs) => [e.data.conversation, ...cs.filter((c) => c.id !== e.data.conversation.id)]);
+        // The user may have switched to another chat while this reply streams: only update the screen for this one.
+        if (!isActive()) return;
         if (e.event === 'start') {
           setMessages((m) => m.map((x) => (x.id === pending.id ? e.data.userMessage : x)));
-          setConversations((cs) => [e.data.conversation, ...cs.filter((c) => c.id !== e.data.conversation.id)]);
         } else if (e.event === 'text') {
           setDraft((d) => d && { ...d, text: d.text + e.data.delta });
         } else if (e.event === 'tool') {
@@ -124,9 +137,9 @@ export function App() {
         }
       });
     } catch (err) {
-      setStreamError((err as Error).message);
+      if (isActive()) setStreamError((err as Error).message);
     } finally {
-      setDraft(null);
+      if (isActive()) setDraft(null);
       refreshConversations();
     }
   };
@@ -153,7 +166,7 @@ export function App() {
     <div className={`app ${sidebarOpen ? '' : 'collapsed'}`}>
       <aside className="sidebar">
         <div className="sidebar-top">
-          <button className="new-chat" onClick={newChat}>
+          <button className="new-chat" onClick={() => newChat()}>
             <span aria-hidden>＋</span> New chat
           </button>
         </div>
@@ -201,12 +214,12 @@ export function App() {
         {signedOut && (
           <div className="banner">
             Claude isn’t signed in on this Mac. Open Terminal and run <code>claude auth login</code>, then{' '}
-            <button className="link" onClick={refreshStatus}>check again</button>.
+            <button className="link" onClick={recheckStatus}>check again</button>.
           </div>
         )}
 
         {view === 'settings' ? (
-          <SettingsPage status={status} onStatus={refreshStatus} settings={settings} onSettings={setSettings} />
+          <SettingsPage status={status} onStatus={recheckStatus} settings={settings} onSettings={setSettings} />
         ) : (
           <>
             <div className="messages" ref={scrollRef} onScroll={onScroll}>

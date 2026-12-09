@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { extname } from 'node:path';
+import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AgentBridge, TurnEvent } from './agent.ts';
 import { EFFORTS, MODELS } from './config.ts';
@@ -33,6 +33,17 @@ const MIME: Record<string, string> = {
 };
 
 const LOCAL_HOSTS = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
+
+const isLocalOrigin = (origin: string) => {
+  try {
+    return LOCAL_HOSTS.test(new URL(origin).host);
+  } catch {
+    return false;
+  }
+};
+
+// Pages may only load scripts, styles, images and connections from this app itself.
+const CSP = "default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 function json(res: ServerResponse, status: number, body: unknown) {
   const s = JSON.stringify(body);
@@ -80,7 +91,19 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server {
     if (!text) throw new HttpError(400, 'text is empty');
     if (running.has(conv.id)) throw new HttpError(409, 'Claude is still answering in this conversation');
     running.add(conv.id);
+    try {
+      await streamTurn(res, conv.id, text);
+    } finally {
+      running.delete(conv.id);
+      // Park a fresh spare for the next new chat.
+      const a = store.getAgent(conv.agentId);
+      if (a) bridge.warmSpare(a, store.getSettings().keepWarm);
+    }
+  }
 
+  async function streamTurn(res: ServerResponse, conversationId: string, text: string) {
+    const conv = store.getConversation(conversationId);
+    if (!conv) throw new HttpError(404, 'Conversation not found');
     const settings = store.getSettings();
     const agent = agentFor(conv.agentId);
     const isFirst = store.listMessages(conv.id).length === 0;
@@ -120,10 +143,7 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server {
     } catch (e) {
       send('error', { code: 'unknown', message: (e as Error).message });
     } finally {
-      running.delete(conv.id);
       res.end();
-      // Park a fresh spare for the next new chat.
-      bridge.warmSpare(agentFor(conv.agentId), store.getSettings().keepWarm);
     }
   }
 
@@ -133,12 +153,12 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server {
     const method = req.method ?? 'GET';
     const parts = path.split('/').filter(Boolean); // ['api', 'conversations', id, ...]
 
-    if (parts[0] !== 'api') return serveStatic(res, path);
-
-    // Block requests from other websites (CSRF / DNS rebinding): only same-machine pages may call the API.
-    const origin = req.headers.origin;
-    if (origin && !LOCAL_HOSTS.test(new URL(origin).host)) throw new HttpError(403, 'Forbidden origin');
+    // Block requests from other websites (CSRF / DNS rebinding): only same-machine pages may use the app.
     if (!LOCAL_HOSTS.test(req.headers.host ?? '')) throw new HttpError(403, 'Forbidden host');
+    const origin = req.headers.origin;
+    if (origin && !isLocalOrigin(origin)) throw new HttpError(403, 'Forbidden origin');
+
+    if (parts[0] !== 'api') return serveStatic(res, path);
     if (method !== 'GET' && method !== 'DELETE' && !(req.headers['content-type'] ?? '').includes('application/json') && req.headers['content-length'] !== '0') {
       throw new HttpError(415, 'Use application/json');
     }
@@ -146,7 +166,7 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server {
     const [, resource, id, sub] = parts;
 
     if (resource === 'status' && method === 'GET') {
-      return json(res, 200, { auth: await bridge.status(), ...bridge.stats() });
+      return json(res, 200, { auth: await bridge.status(url.searchParams.get('refresh') === '1'), ...bridge.stats() });
     }
     if (resource === 'metrics' && method === 'GET') {
       const m = process.memoryUsage();
@@ -242,17 +262,29 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server {
 
   async function serveStatic(res: ServerResponse, path: string) {
     if (!webDist) throw new HttpError(404, 'Not found');
-    const rel = decodeURIComponent(path).replace(/^\/+/, '');
-    if (rel.split('/').some((p) => p === '..')) throw new HttpError(400, 'Bad path');
-    const tryFile = async (p: string) => readFile(fileURLToPath(new URL(p, webDist)));
+    const distDir = resolve(fileURLToPath(webDist));
+    let rel: string;
+    try {
+      rel = decodeURIComponent(path).replace(/^\/+/, '');
+    } catch {
+      throw new HttpError(400, 'Bad path');
+    }
+    // Only plain relative paths inside web/dist: no URLs, drive-style colons, backslashes or NUL bytes.
+    if (/[:\\\0]/.test(rel)) throw new HttpError(400, 'Bad path');
+    const inDist = (p: string) => {
+      const full = resolve(distDir, p);
+      if (full !== distDir && !full.startsWith(distDir + sep)) throw new HttpError(400, 'Bad path');
+      return full;
+    };
     let file: Buffer;
     let ext = extname(rel);
     try {
-      file = await tryFile(rel || 'index.html');
+      file = await readFile(inDist(rel || 'index.html'));
       if (!rel) ext = '.html';
-    } catch {
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
       try {
-        file = await tryFile('index.html'); // SPA fallback
+        file = await readFile(inDist('index.html')); // SPA fallback
         ext = '.html';
       } catch {
         res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' });
@@ -263,6 +295,8 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server {
     res.writeHead(200, {
       'content-type': MIME[ext] ?? 'application/octet-stream',
       'cache-control': rel.startsWith('assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+      'content-security-policy': CSP,
+      'x-content-type-options': 'nosniff',
     });
     res.end(file);
   }
