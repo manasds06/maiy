@@ -20,7 +20,7 @@ describe('Store', () => {
       name: 'General',
       model: 'claude-opus-5-5',
       effort: 'low',
-      allowedTools: ['WebSearch', 'WebFetch'],
+      allowedTools: ['WebSearch', 'WebFetch', 'Files', 'Commands'],
     });
   });
 
@@ -152,5 +152,18 @@ describe('Store', () => {
     const a = store.updateAgent(GENERAL_AGENT_ID, { model: 'claude-sonnet-5-5', effort: 'high' });
     expect(a).toMatchObject({ model: 'claude-sonnet-5-5', effort: 'high' });
     expect(store.updateAgent('missing', { name: 'x' })).toBeUndefined();
+  });
+});
+
+describe('upgrade to v3', () => {
+  it('gives an existing General the workspace abilities', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pa-db-'));
+    const path = join(dir, 'p.db');
+    const s1 = new Store(path);
+    s1.db.exec("UPDATE agents SET allowed_tools = '[\"WebSearch\",\"WebFetch\"]'; PRAGMA user_version = 2;");
+    s1.close();
+    const s2 = new Store(path);
+    expect(s2.getAgent(GENERAL_AGENT_ID)!.allowedTools).toEqual(['WebSearch', 'WebFetch', 'Files', 'Commands']);
+    s2.close();
   });
 });

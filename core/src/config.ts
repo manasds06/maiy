@@ -13,7 +13,11 @@ export const config = {
 };
 
 export const DEFAULT_MODEL = 'claude-opus-5-5';
-export const PHASE1_TOOLS = ['WebSearch', 'WebFetch'];
+/** Every ability (see abilities.ts). General always has all of them; new agents start with the web ones. */
+export const ALL_ABILITIES = ['WebSearch', 'WebFetch', 'Files', 'Commands'];
+export const WEB_ABILITIES = ['WebSearch', 'WebFetch'];
+export const TASK_MAX_STEPS = 25;
+export const BACKGROUND_MODEL = 'claude-haiku-5-5';
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type Effort = (typeof EFFORTS)[number];
 
@@ -27,9 +31,24 @@ export const MODELS = [
 export const BASE_SYSTEM_PROMPT = [
   "You are the user's personal assistant, running in a private app on their Mac.",
   'Be direct and concise. Use Markdown when it helps (lists, tables, code blocks).',
-  'You can search the web and read web pages when a question needs current or specific information; say briefly what you looked up.',
-  'You cannot edit files or run commands yet.',
 ].join(' ');
+
+/** What the agent can do, in its own words. */
+export function abilitiesPrompt(abilities: string[], workspace: string): string {
+  const parts: string[] = [];
+  if (abilities.includes('WebSearch') || abilities.includes('WebFetch')) {
+    parts.push('You can search the web and read web pages when a question needs current or specific information; say briefly what you looked up.');
+  }
+  const files = abilities.includes('Files');
+  const cmds = abilities.includes('Commands');
+  if (files || cmds) {
+    const can = [files && 'read and write files there', cmds && 'run commands there (sandboxed, with no internet access)'].filter(Boolean).join(' and ');
+    parts.push(`Your workspace folder is ${workspace}. You can ${can}. Nothing outside that folder is reachable.`);
+  }
+  if (!files) parts.push('You can’t read or write files.');
+  if (!cmds) parts.push('You can’t run commands.');
+  return parts.join(' ');
+}
 
 /** Who this agent is: its name, its job and how it talks. */
 export function agentPrompt(a: Pick<Agent, 'name' | 'instructions' | 'personality'>): string {

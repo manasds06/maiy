@@ -17,11 +17,12 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
   createSdkMcpServer: vi.fn((o: { name: string; tools: unknown[] }) => ({ type: 'sdk', name: o.name, tools: o.tools })),
   tool: vi.fn((name: string, _d: string, _s: unknown, handler: unknown) => ({ name, handler })),
   prewarm: vi.fn(() => (sdk.spare ? Promise.resolve(sdk.spare()) : Promise.reject(new Error('no spare in tests')))),
-  query: vi.fn(({ prompt, options }: { prompt: AsyncIterable<unknown>; options: Record<string, unknown> }) => {
+  query: vi.fn(({ prompt, options }: { prompt: AsyncIterable<unknown> | string; options: Record<string, unknown> }) => {
     sdk.lastOptions = options;
     sdk.queries++;
+    const input = typeof prompt === 'string' ? [{ message: { content: prompt } }] : prompt;
     async function* run() {
-      for await (const msg of prompt) {
+      for await (const msg of input) {
         sdk.prompts.push((msg as { message: { content: string } }).message.content);
         const turn = sdk.script.shift() ?? [];
         for (const m of turn) {
@@ -71,7 +72,8 @@ describe('SdkBridge with a mocked SDK', () => {
     expect(r.error).toBeUndefined();
     expect(events).toEqual([{ type: 'text', delta: 'Hel' }, { type: 'text', delta: 'lo' }]);
     const o = sdk.lastOptions!;
-    expect(o.tools).toEqual(['WebSearch', 'WebFetch']);
+    expect(o.tools).toEqual(['WebSearch', 'WebFetch', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash']);
+    expect((o.sandbox as { enabled: boolean }).enabled).toBe(true);
     expect(o.model).toBe('claude-opus-5-5');
     expect(o.effort).toBe('low');
     expect(o.includePartialMessages).toBe(true);
@@ -247,8 +249,9 @@ describe('SdkBridge with a mocked SDK', () => {
       const o = sdk.lastOptions!;
       expect(o.persistSession).toBe(false);
       expect(o.mcpServers).toBeUndefined();
-      expect(o.allowedTools).toEqual(['WebSearch', 'WebFetch']);
+      expect(o.allowedTools).toEqual(['WebSearch', 'WebFetch', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash']);
       expect(String(o.systemPrompt)).not.toContain('save_memory');
+      expect(String(o.systemPrompt)).not.toContain('create_reminder');
       await bridge.shutdown();
     });
 
@@ -261,4 +264,78 @@ describe('SdkBridge with a mocked SDK', () => {
       expect(bridge.hasLive('c1')).toBe(false);
     });
   });
+
+describe('tasks and abilities', () => {
+  const ok = (t: string) => [delta(t), { type: 'result', subtype: 'success', is_error: false, result: t, session_id: 'S1' }];
+  const memTools = () => ({ save: vi.fn(() => ''), update: vi.fn(() => ''), forget: vi.fn(() => '') });
+  const taskTools = () => ({
+    remind: vi.fn(async () => 'Reminder set.'),
+    schedule: vi.fn(async () => 'Scheduled.'),
+    list: vi.fn(async () => 'Nothing scheduled.'),
+    cancel: vi.fn(async () => 'Cancelled.'),
+    start: vi.fn(async () => 'Started.'),
+    readJournal: vi.fn(async () => 'Studied.'),
+    searchJournal: vi.fn(async () => 'No entries.'),
+  });
+  const webOnly = { ...agent, id: 'w', allowedTools: ['WebSearch'] };
+
+  it('chat turns get task tools and the current time', async () => {
+    sdk.script.push(ok('hi'));
+    const t = taskTools();
+    await bridge.runTurn(req({ memory: { entries: [], tools: memTools() }, tasks: t }), () => {});
+    const o = sdk.lastOptions!;
+    expect(o.allowedTools).toEqual(expect.arrayContaining(['mcp__tasks__create_reminder', 'mcp__tasks__schedule_task', 'mcp__tasks__start_task', 'mcp__tasks__search_journal']));
+    expect(sdk.prompts[0]).toMatch(/^\(Now: .+\)\n\nhi$/);
+    const server = (o.mcpServers as Record<string, { tools: { name: string; handler: (a: unknown) => Promise<{ content: { text: string }[] }> }[] }>).tasks;
+    const r = await server.tools.find((x) => x.name === 'create_reminder')!.handler({ text: 'Call mum', at: '2026-12-09T17:00' });
+    expect(t.remind).toHaveBeenCalledWith('Call mum', { at: '2026-12-09T17:00', cron: undefined });
+    expect(r.content[0].text).toBe('Reminder set.');
+    await server.tools.find((x) => x.name === 'start_task')!.handler({ title: 'Flights', prompt: 'Find flights' });
+    expect(t.start).toHaveBeenCalledWith('Flights', 'Find flights');
+    await bridge.shutdown();
+  });
+
+  it('agents without files or commands get no sandbox and are told so', async () => {
+    sdk.script.push(ok('hi'));
+    await bridge.runTurn(req({ agent: webOnly }), () => {});
+    const o = sdk.lastOptions!;
+    expect(o.tools).toEqual(['WebSearch']);
+    expect(o.sandbox).toBeUndefined();
+    expect(o.hooks).toBeUndefined();
+    expect(String(o.systemPrompt)).toMatch(/can’t read or write files/);
+    await bridge.shutdown();
+  });
+
+  it('runs a task to the end with a step log', async () => {
+    sdk.script.push([
+      { type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'Searching.' }, { type: 'tool_use', id: 't1', name: 'WebSearch', input: { query: 'flights' } }] } },
+      { type: 'result', subtype: 'success', is_error: false, result: 'Cheapest is $90' },
+    ]);
+    const steps: unknown[] = [];
+    const r = await bridge.runTask({ agent, prompt: 'Find flights', memory: [] }, (s) => steps.push(s));
+    expect(r).toEqual({ text: 'Cheapest is $90' });
+    expect(steps).toEqual([{ kind: 'text', text: 'Searching.' }, { kind: 'tool', text: 'WebSearch: flights' }]);
+    const o = sdk.lastOptions!;
+    expect(o).toMatchObject({ maxTurns: 25, persistSession: false, model: agent.model });
+    expect(o.mcpServers).toBeUndefined();
+    expect(String(o.systemPrompt)).toContain('working on a task by yourself');
+  });
+
+  it('a task that hits the step limit or fails says why', async () => {
+    sdk.script.push([{ type: 'result', subtype: 'error_max_turns', is_error: true, errors: [] }]);
+    expect((await bridge.runTask({ agent, prompt: 'x' }, () => {})).error).toMatchObject({ message: expect.stringMatching(/25 steps/) });
+    sdk.script.push([{ type: 'result', subtype: 'success', is_error: true, result: 'You have hit your usage limit' }]);
+    expect((await bridge.runTask({ agent, prompt: 'x' }, () => {})).error?.code).toBe('usage_limit');
+  });
+
+  it('quick background jobs use a small model with no tools', async () => {
+    sdk.script.push(ok('Good morning'));
+    const r = await bridge.runTask({ agent, prompt: 'brief', bare: true, model: 'claude-haiku-5-5', system: 'Write a brief.' }, () => {});
+    expect(r.text).toBe('Good morning');
+    const o = sdk.lastOptions!;
+    expect(o).toMatchObject({ model: 'claude-haiku-5-5', tools: [], allowedTools: [], maxTurns: 1, systemPrompt: 'Write a brief.' });
+    expect(o.sandbox).toBeUndefined();
+  });
+});
+
 });

@@ -14,7 +14,8 @@ import {
   type SDKUserMessage,
   type SpareProcess,
 } from '@anthropic-ai/claude-agent-sdk';
-import { BASE_SYSTEM_PROMPT, agentPrompt } from './config.ts';
+import { BASE_SYSTEM_PROMPT, TASK_MAX_STEPS, abilitiesPrompt, agentPrompt } from './config.ts';
+import { abilityOptions } from './abilities.ts';
 import { MEMORY_CATEGORIES, type Agent, type Memory, type MemoryCategory, type ToolUse } from './db.ts';
 import { MEMORY_GUIDE, memoryDelta, renderMemoryBlock, snapshot } from './memory.ts';
 
@@ -31,6 +32,17 @@ export interface MemoryTools {
   forget(id: string): string;
 }
 
+/** What the task and schedule tools do for one turn. `when` is a local ISO time (`at`) or a 5-field cron. */
+export interface TaskTools {
+  remind(text: string, when: { at?: string; cron?: string }): Promise<string>;
+  schedule(prompt: string, when: { at?: string; cron?: string }, agentName?: string): Promise<string>;
+  list(): Promise<string>;
+  cancel(id: string): Promise<string>;
+  start(title: string, prompt: string): Promise<string>;
+  readJournal(day: string): Promise<string>;
+  searchJournal(text: string): Promise<string>;
+}
+
 export interface TurnRequest {
   conversationId: string;
   sessionId: string | null;
@@ -42,6 +54,32 @@ export interface TurnRequest {
   memory?: { entries: Memory[]; tools: MemoryTools };
   /** Don't let Claude keep this chat on disk (incognito). */
   ephemeral?: boolean;
+  /** Reminders, schedules, background tasks and the journal. Only with memory (never incognito). */
+  tasks?: TaskTools;
+}
+
+/** A one-shot run: a background task, or (with `bare`) a quick job such as a brief. */
+export interface TaskRequest {
+  agent: Agent;
+  prompt: string;
+  /** Read-only memory for the prompt. */
+  memory?: Memory[];
+  /** No tools and a single turn, for briefs, nudges and the journal. */
+  bare?: boolean;
+  model?: string;
+  /** Replaces the whole system prompt (bare jobs). */
+  system?: string;
+  abort?: AbortController;
+}
+
+export interface TaskStepEvent {
+  kind: 'tool' | 'text';
+  text: string;
+}
+
+export interface TaskRunResult {
+  text: string;
+  error?: { code: AgentErrorCode; message: string };
 }
 
 export type AgentErrorCode = 'not_signed_in' | 'usage_limit' | 'overloaded' | 'interrupted' | 'session_missing' | 'unknown';
@@ -64,6 +102,8 @@ export interface AuthStatus {
 
 export interface AgentBridge {
   runTurn(req: TurnRequest, onEvent: (e: TurnEvent) => void): Promise<TurnResult>;
+  /** Run a task or a quick background job to the end, separate from any chat. */
+  runTask(req: TaskRequest, onStep: (s: TaskStepEvent) => void): Promise<TaskRunResult>;
   /** Start (or keep) a process ready so the next message in this conversation starts fast. */
   warm(req: Omit<TurnRequest, 'prompt'>): void;
   /** Keep a parked spare process for brand-new conversations. */
@@ -143,6 +183,7 @@ class Inbox implements AsyncIterable<SDKUserMessage> {
 
 interface ToolCtx {
   tools?: MemoryTools;
+  tasks?: TaskTools;
 }
 
 export const MEMORY_TOOL_NAMES = ['mcp__memory__save_memory', 'mcp__memory__update_memory', 'mcp__memory__forget_memory'];
@@ -174,11 +215,74 @@ function memoryServer(ctx: ToolCtx) {
   });
 }
 
-/** Everything after the base prompt: who the agent is, and what it remembers. */
-function agentSystemPrompt(agent: Agent, memory?: Memory[]) {
-  const parts = [agentPrompt(agent)];
+export const TASK_TOOL_NAMES = [
+  'mcp__tasks__create_reminder',
+  'mcp__tasks__schedule_task',
+  'mcp__tasks__list_schedules',
+  'mcp__tasks__cancel_schedule',
+  'mcp__tasks__start_task',
+  'mcp__tasks__read_journal',
+  'mcp__tasks__search_journal',
+];
+
+const TASKS_GUIDE = [
+  'You can set reminders (create_reminder), run things on a schedule (schedule_task), and hand longer jobs to a background task (start_task) that keeps working after the chat and reports back with a notification.',
+  'Times are local. Use `at` (like 2026-12-09T17:00) for one time, or a 5-field cron (like "0 8 * * 1-5" for weekdays at 8:00) for repeats.',
+  'Each message starts with the current time in brackets; never mention it.',
+  'The daily journal (read_journal, search_journal) records what the user worked on and asked about each day.',
+].join(' ');
+
+/** In-process task tools. `ctx.tasks` is pointed at the current turn's handlers. */
+function tasksServer(ctx: ToolCtx) {
+  const reply = (text: string) => ({ content: [{ type: 'text' as const, text }] });
+  const use = async (f: (t: TaskTools) => Promise<string>) => {
+    if (!ctx.tasks) return reply('Tasks are not available right now.');
+    try {
+      return reply(await f(ctx.tasks));
+    } catch (e) {
+      return reply(`That didn’t work: ${(e as Error).message}`);
+    }
+  };
+  const at = z.string().optional().describe('One time, local, like 2026-12-09T17:00');
+  const cron = z.string().optional().describe('Repeating, 5-field cron in local time, like "0 8 * * 1-5"');
+  return createSdkMcpServer({
+    name: 'tasks',
+    version: '1.0.0',
+    tools: [
+      tool('create_reminder', 'Remind the user with a Mac notification at a time, once (at) or repeating (cron).', { text: z.string().min(1).max(300), at, cron }, async (a) =>
+        use((t) => t.remind(a.text, { at: a.at, cron: a.cron })),
+      ),
+      tool(
+        'schedule_task',
+        'Run a task on a schedule, once (at) or repeating (cron). The task runs by itself and its result is posted to the chat with a notification.',
+        { prompt: z.string().min(1).max(4000).describe('What to do, written as an instruction'), at, cron, agent: z.string().optional().describe('Agent name; default is you') },
+        async (a) => use((t) => t.schedule(a.prompt, { at: a.at, cron: a.cron }, a.agent)),
+      ),
+      tool('list_schedules', 'List reminders and scheduled tasks with their ids.', {}, async () => use((t) => t.list())),
+      tool('cancel_schedule', 'Cancel a reminder or scheduled task by id.', { id: z.string() }, async (a) => use((t) => t.cancel(a.id))),
+      tool(
+        'start_task',
+        'Start a background task now for a longer job (research, writing files). It works by itself and reports back with a notification.',
+        { title: z.string().min(1).max(100), prompt: z.string().min(1).max(4000) },
+        async (a) => use((t) => t.start(a.title, a.prompt)),
+      ),
+      tool('read_journal', 'Read the journal entry for a day (YYYY-MM-DD).', { date: z.string() }, async (a) => use((t) => t.readJournal(a.date))),
+      tool('search_journal', 'Search the journal for a word or phrase.', { text: z.string().min(1) }, async (a) => use((t) => t.searchJournal(a.text))),
+    ],
+  });
+}
+
+/** "Wednesday, December 9, 2026, 14:05" in local time. */
+export function nowLine(d = new Date()): string {
+  const date = d.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
+  return `(Now: ${date}, ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')})`;
+}
+
+/** Everything after the base prompt: who the agent is, what it can do, and what it remembers. */
+function agentSystemPrompt(agent: Agent, workspace: string, memory?: Memory[]) {
+  const parts = [agentPrompt(agent), abilitiesPrompt(agent.allowedTools, workspace)];
   if (memory) {
-    parts.push(MEMORY_GUIDE);
+    parts.push(TASKS_GUIDE, MEMORY_GUIDE);
     const block = renderMemoryBlock(memory);
     if (block) parts.push(block);
   }
@@ -224,6 +328,13 @@ function toolDetail(input: unknown): string | undefined {
   return typeof v === 'string' ? v.slice(0, 200) : undefined;
 }
 
+function fileDetail(input: unknown): string | undefined {
+  if (!input || typeof input !== 'object') return undefined;
+  const i = input as Record<string, unknown>;
+  const v = i.file_path ?? i.command ?? i.pattern;
+  return typeof v === 'string' ? v.slice(0, 200) : undefined;
+}
+
 export class SdkBridge implements AgentBridge {
   private live = new Map<string, Live>();
   private spare?: { proc?: SpareProcess; promise: Promise<SpareProcess | undefined>; toolsKey: string; ctx: ToolCtx };
@@ -242,15 +353,16 @@ export class SdkBridge implements AgentBridge {
 
   /** Options fixed for a process's whole life. `ctx` set = memory tools on. */
   private hostOptions(agent: Agent, ctx?: ToolCtx, ephemeral = false): Options {
+    const ab = abilityOptions(agent.allowedTools, this.workspace);
     return {
-      tools: agent.allowedTools,
-      allowedTools: ctx ? [...agent.allowedTools, ...MEMORY_TOOL_NAMES] : agent.allowedTools,
+      ...ab,
+      allowedTools: ctx ? [...ab.allowedTools!, ...MEMORY_TOOL_NAMES, ...TASK_TOOL_NAMES] : ab.allowedTools,
       permissionMode: 'dontAsk',
       settingSources: [],
       strictMcpConfig: true,
       includePartialMessages: true,
       env: cleanEnv(),
-      ...(ctx ? { mcpServers: { memory: memoryServer(ctx) } } : {}),
+      ...(ctx ? { mcpServers: { memory: memoryServer(ctx), tasks: tasksServer(ctx) } } : {}),
       ...(ephemeral ? { persistSession: false } : {}),
     };
   }
@@ -313,7 +425,7 @@ export class SdkBridge implements AgentBridge {
         cwd: this.workspace,
         model: agent.model,
         effort: agent.effort,
-        systemPrompt: `${BASE_SYSTEM_PROMPT}\n\n${agentSystemPrompt(agent, req.memory?.entries)}`,
+        systemPrompt: `${BASE_SYSTEM_PROMPT}\n\n${agentSystemPrompt(agent, this.workspace, req.memory?.entries)}`,
         ...(req.sessionId ? { resume: req.sessionId } : {}),
       },
     });
@@ -344,7 +456,7 @@ export class SdkBridge implements AgentBridge {
           cwd: this.workspace,
           model: req.agent.model,
           settings: { effortLevel: req.agent.effort } as never,
-          appendSystemPrompt: agentSystemPrompt(req.agent, req.memory.entries),
+          appendSystemPrompt: agentSystemPrompt(req.agent, this.workspace, req.memory.entries),
         },
       });
       // Any refusal, including option_not_applied (the model or effort was not taken), means this
@@ -425,11 +537,13 @@ export class SdkBridge implements AgentBridge {
     clearTimeout(l.timer);
     let prompt = req.prompt;
     l.ctx.tools = req.memory?.tools;
+    l.ctx.tasks = req.tasks;
     if (req.memory) {
       const note = memoryDelta(l.seen, req.memory.entries);
       l.seen = snapshot(req.memory.entries);
       if (note) prompt = `${note}\n\n${prompt}`;
     }
+    if (req.tasks) prompt = `${nowLine()}\n\n${prompt}`;
     l.inbox.push(prompt);
 
     let text = '';
@@ -521,6 +635,73 @@ export class SdkBridge implements AgentBridge {
     }
     l.interrupted = false;
     return result;
+  }
+
+  async runTask(req: TaskRequest, onStep: (s: TaskStepEvent) => void): Promise<TaskRunResult> {
+    const { agent } = req;
+    const options: Options = req.bare
+      ? {
+          tools: [],
+          allowedTools: [],
+          permissionMode: 'dontAsk',
+          settingSources: [],
+          strictMcpConfig: true,
+          env: cleanEnv(),
+          maxTurns: 1,
+          systemPrompt: req.system ?? BASE_SYSTEM_PROMPT,
+        }
+      : {
+          ...this.hostOptions(agent),
+          includePartialMessages: false,
+          maxTurns: TASK_MAX_STEPS,
+          systemPrompt: [
+            BASE_SYSTEM_PROMPT,
+            agentSystemPrompt(agent, this.workspace),
+            req.memory ? renderMemoryBlock(req.memory) : '',
+            `You are working on a task by yourself in the background; the user is not watching and can’t answer questions. Do the whole job, then reply with the result for the user, short and clear. You have at most ${TASK_MAX_STEPS} steps.`,
+            nowLine(),
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
+        };
+    let text = '';
+    let errorText: string | undefined;
+    let sdkError: string | undefined;
+    let maxed = false;
+    try {
+      const q = query({
+        prompt: req.prompt,
+        options: { ...options, cwd: this.workspace, model: req.model ?? agent.model, effort: req.bare ? 'low' : agent.effort, persistSession: false, ...(req.abort ? { abortController: req.abort } : {}) },
+      });
+      for await (const m of q) {
+        if (m.type === 'assistant') {
+          if (m.error) sdkError = m.error;
+          if (m.parent_tool_use_id !== null) continue;
+          for (const b of m.message.content as { type: string; text?: string; name?: string; input?: unknown }[]) {
+            if (b.type === 'text' && b.text?.trim()) onStep({ kind: 'text', text: b.text.trim() });
+            if ((b.type === 'tool_use' || b.type === 'server_tool_use') && b.name) {
+              const d = toolDetail(b.input) ?? fileDetail(b.input);
+              onStep({ kind: 'tool', text: d ? `${b.name}: ${d}` : b.name });
+            }
+          }
+        } else if (m.type === 'result') {
+          if (m.subtype === 'error_max_turns') maxed = true;
+          else if (m.is_error) errorText = m.subtype === 'success' ? m.result : (m as { errors?: string[] }).errors?.join('; ');
+          else if (m.subtype === 'success') text = m.result;
+          break;
+        }
+      }
+    } catch (e) {
+      errorText = (e as Error).message;
+    }
+    if (req.abort?.signal.aborted) return { text, error: { code: 'interrupted', message: ERROR_MESSAGES.interrupted } };
+    if (maxed) return { text, error: { code: 'unknown', message: `Stopped after ${TASK_MAX_STEPS} steps without finishing.` } };
+    if (errorText !== undefined || sdkError) {
+      const code = classifyError(errorText, sdkError);
+      if (code === 'not_signed_in') this.authOverride = { signedIn: false, detail: errorText };
+      return { text, error: { code, message: code === 'unknown' && errorText ? `${ERROR_MESSAGES.unknown} ${errorText}` : ERROR_MESSAGES[code] } };
+    }
+    return { text };
   }
 
   async interrupt(conversationId: string) {

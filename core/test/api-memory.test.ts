@@ -70,7 +70,7 @@ describe('agents', () => {
 
   it('keeps General whole: it cannot be deleted or lose abilities', async () => {
     expect((await call('DELETE', '/api/agents/general')).status).toBe(400);
-    expect((await call('PATCH', '/api/agents/general', { allowedTools: [] })).body.allowedTools).toEqual(['WebSearch', 'WebFetch']);
+    expect((await call('PATCH', '/api/agents/general', { allowedTools: [] })).body.allowedTools).toEqual(['WebSearch', 'WebFetch', 'Files', 'Commands']);
   });
 
   it('refuses to delete an agent while it is answering', async () => {

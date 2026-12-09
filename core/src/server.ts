@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AgentBridge, MemoryTools, TurnEvent, TurnRequest } from './agent.ts';
-import { EFFORTS, MODELS, PHASE1_TOOLS } from './config.ts';
+import { ALL_ABILITIES, EFFORTS, MODELS, WEB_ABILITIES } from './config.ts';
 import { GENERAL_AGENT_ID, MEMORY_CATEGORIES, type Agent, type AppSettings, type MemoryNote, type Message, type Store } from './db.ts';
 import { MemoryScheduler, type Extractor } from './memory.ts';
 
@@ -334,11 +334,11 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
       patch.effort = b.effort as (typeof EFFORTS)[number];
     }
     if (b.allowedTools !== undefined) {
-      if (!Array.isArray(b.allowedTools) || b.allowedTools.some((t) => !PHASE1_TOOLS.includes(t as string))) {
-        throw new HttpError(400, `allowedTools can only include ${PHASE1_TOOLS.join(', ')}`);
+      if (!Array.isArray(b.allowedTools) || b.allowedTools.some((t) => !ALL_ABILITIES.includes(t as string))) {
+        throw new HttpError(400, `allowedTools can only include ${ALL_ABILITIES.join(', ')}`);
       }
       // General can do everything; other agents keep the abilities they're given, in a stable order.
-      patch.allowedTools = isGeneral ? [...PHASE1_TOOLS] : PHASE1_TOOLS.filter((t) => (b.allowedTools as string[]).includes(t));
+      patch.allowedTools = isGeneral ? [...ALL_ABILITIES] : ALL_ABILITIES.filter((t) => (b.allowedTools as string[]).includes(t));
     }
     return patch;
   }
@@ -458,7 +458,7 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
             icon: input.icon ?? '✦',
             instructions: input.instructions ?? '',
             personality: input.personality ?? '',
-            allowedTools: input.allowedTools ?? [...PHASE1_TOOLS],
+            allowedTools: input.allowedTools ?? [...WEB_ABILITIES],
             model: input.model ?? store.getAgent(GENERAL_AGENT_ID)!.model,
             effort: input.effort ?? 'low',
           });

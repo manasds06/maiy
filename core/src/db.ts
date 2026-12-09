@@ -3,7 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { migrateTasks } from './db-tasks.ts';
-import { DEFAULT_MODEL, PHASE1_TOOLS, type Effort } from './config.ts';
+import { ALL_ABILITIES, DEFAULT_MODEL, type Effort } from './config.ts';
 
 export interface Agent {
   id: string;
@@ -266,7 +266,11 @@ export class Store {
     `);
     if (startVersion < 1) this.migrateToV1();
     if (startVersion < 2) this.migrateToV2();
-    if (startVersion < 3) migrateTasks(this.db);
+    if (startVersion < 3) {
+      migrateTasks(this.db);
+      // General gets the new abilities (files and commands in the workspace).
+      this.db.prepare("UPDATE agents SET allowed_tools = ? WHERE id = 'general'").run(JSON.stringify(ALL_ABILITIES));
+    }
     this.db.exec('CREATE TABLE IF NOT EXISTS memory_deleted (content TEXT NOT NULL, created_at INTEGER NOT NULL)');
     const now = Date.now();
     this.db
@@ -274,7 +278,7 @@ export class Store {
         `INSERT OR IGNORE INTO agents (id, name, icon, instructions, allowed_tools, model, effort, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(GENERAL_AGENT_ID, 'General', '✦', GENERAL_INSTRUCTIONS, JSON.stringify(PHASE1_TOOLS), DEFAULT_MODEL, 'low', now, now);
+      .run(GENERAL_AGENT_ID, 'General', '✦', GENERAL_INSTRUCTIONS, JSON.stringify(ALL_ABILITIES), DEFAULT_MODEL, 'low', now, now);
   }
 
   // Agents
