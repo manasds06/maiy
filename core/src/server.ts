@@ -2,9 +2,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { readFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AgentBridge, MemoryTools, TurnEvent, TurnRequest } from './agent.ts';
+import type { AgentBridge, ArtifactTools, MemoryTools, TurnEvent, TurnRequest } from './agent.ts';
+import { ArtifactStore } from './db-artifacts.ts';
+import { FRAME_CSP, FRAME_HTML } from './artifact-frame.ts';
 import { ALL_ABILITIES, EFFORTS, MODELS, WEB_ABILITIES } from './config.ts';
-import { GENERAL_AGENT_ID, MEMORY_CATEGORIES, type Agent, type AppSettings, type MemoryNote, type Message, type Store } from './db.ts';
+import { GENERAL_AGENT_ID, MEMORY_CATEGORIES, type Agent, type AppSettings, type ArtifactCard, type MemoryNote, type Message, type Store } from './db.ts';
 import { MemoryScheduler, type Extractor } from './memory.ts';
 import { TaskStore } from './db-tasks.ts';
 import { Jobs } from './jobs.ts';
@@ -134,6 +136,49 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs, not
     : undefined;
 
   const taskStore = new TaskStore(store);
+  const artifactStore = new ArtifactStore(store);
+
+  /** Artifact tools for one chat turn: saved artifacts go to the page now and onto the reply as cards. */
+  function artifactTools(agent: Agent, cards: ArtifactCard[], send: SseSend): ArtifactTools {
+    const saved = (a: { id: string; title: string }) => {
+      const full = artifactStore.getArtifact(a.id)!;
+      const i = cards.findIndex((c) => c.id === a.id);
+      if (i >= 0) cards[i] = { id: a.id, title: full.title };
+      else cards.push({ id: a.id, title: full.title });
+      send('artifact-saved', { artifact: full });
+      broadcast('artifacts', {});
+      return full;
+    };
+    const missing = (id: string) => `No artifact has the id ${id}. Use list_artifacts to see them.`;
+    return {
+      async create(title, html) {
+        const a = saved(artifactStore.createArtifact({ agentId: agent.id, title, html }));
+        return `Created “${a.title}” (id ${a.id}). It’s open next to the chat.`;
+      },
+      async update(id, html, title) {
+        const a = artifactStore.updateArtifact(id, html, title);
+        if (!a) return missing(id);
+        saved(a);
+        return `Updated “${a.title}”. The user can undo this.`;
+      },
+      async edit(id, oldText, newText) {
+        const r = artifactStore.editArtifact(id, oldText, newText);
+        if (r === 'not_found') return missing(id);
+        if (r === 'missing') return 'Couldn’t find that exact text in the artifact. Read it with read_artifact and try again.';
+        if (r === 'ambiguous') return 'That text appears more than once. Include more of the surrounding text so it matches only one place.';
+        const a = saved(artifactStore.getArtifact(id)!);
+        return `Changed “${a.title}”. The user can undo this.`;
+      },
+      async read(id) {
+        return artifactStore.getArtifact(id)?.html ?? missing(id);
+      },
+      async list() {
+        const all = artifactStore.listArtifacts();
+        if (!all.length) return 'No artifacts yet.';
+        return all.map((a) => `${a.id}: ${a.title} (changed ${new Date(a.updatedAt).toLocaleString('en-US')})`).join('\n');
+      },
+    };
+  }
   const jobs = new Jobs({ store, tasks: taskStore, bridge, notify: notify ?? (() => {}), emit: (e, d) => broadcast(e, d) });
   // Background jobs start only once this process owns the port (index.ts), so a second copy of
   // maiy that fails to start never touches the first one's tasks or sends duplicate reminders.
@@ -213,21 +258,23 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs, not
     const text = str(body.text, 'text').trim();
     if (!text) throw new HttpError(400, 'text is empty');
     if (running.has(agent.id)) throw new HttpError(409, `${agent.name} is still answering`);
+    const open = typeof body.openArtifactId === 'string' ? artifactStore.getArtifact(body.openArtifactId) : undefined;
     running.add(agent.id);
     try {
-      await streamTurn(res, agent, text);
+      await streamTurn(res, agent, text, open && { id: open.id, title: open.title });
     } finally {
       running.delete(agent.id);
     }
   }
 
-  async function streamTurn(res: ServerResponse, agent: Agent, text: string) {
+  async function streamTurn(res: ServerResponse, agent: Agent, text: string, open?: ArtifactCard) {
     const thread = store.threadFor(agent.id);
     const settings = store.getSettings();
     const userMsg = store.addMessage({ conversationId: thread.id, role: 'user', content: text });
     const send = openSse(res);
     send('start', { userMessage: userMsg });
     const notes: MemoryNote[] = [];
+    const cards: ArtifactCard[] = [];
 
     try {
       const turn = {
@@ -237,10 +284,13 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs, not
         idleMs: idleMs(settings),
         memory: { entries: store.listMemories(), tools: memoryTools(agent, notes, send) },
         tasks: jobs.toolsFor(agent),
+        artifacts: artifactTools(agent, cards, send),
       };
       const onEvent = (e: TurnEvent) => send(e.type, e);
       const posted = jobs.takePosted(agent.id);
-      let result = await bridge.runTurn({ ...turn, sessionId: thread.sdkSessionId, prompt: posted ? `${posted}\n\n${text}` : text }, onEvent);
+      const openLine = open ? `(The user has the artifact “${open.title}” (id ${open.id}) open next to the chat.)` : '';
+      const prompt = [posted, openLine, text].filter(Boolean).join('\n\n');
+      let result = await bridge.runTurn({ ...turn, sessionId: thread.sdkSessionId, prompt }, onEvent);
       if (result.error?.code === 'session_missing') {
         store.setSessionId(thread.id, null);
         const recent = store.pageMessages(thread.id, { limit: 21 }).messages.filter((m) => m.id !== userMsg.id);
@@ -249,12 +299,13 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs, not
       }
       if (result.sessionId && result.sessionId !== store.getConversation(thread.id)?.sdkSessionId) store.setSessionId(thread.id, result.sessionId);
       const assistant =
-        result.text || result.error
+        result.text || result.error || cards.length
           ? store.addMessage({
               conversationId: thread.id,
               role: 'assistant',
               content: result.text,
               tools: result.tools,
+              artifacts: cards,
               error: result.error && result.error.code !== 'interrupted' ? result.error.message : null,
             })
           : null;
@@ -368,6 +419,16 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs, not
     const origin = req.headers.origin;
     if (origin && !isLocalOrigin(origin)) throw new HttpError(403, 'Forbidden origin');
 
+    if (path === '/artifact-frame' && method === 'GET') {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-cache',
+        'content-security-policy': FRAME_CSP,
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(FRAME_HTML);
+      return;
+    }
     if (parts[0] !== 'api') return serveStatic(res, path);
     if (method !== 'GET' && method !== 'DELETE' && !(req.headers['content-type'] ?? '').includes('application/json') && req.headers['content-length'] !== '0') {
       throw new HttpError(415, 'Use application/json');
@@ -459,6 +520,50 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs, not
           broadcast('memory', {});
           res.writeHead(204).end();
           return;
+        }
+      }
+    }
+
+    if (resource === 'artifacts') {
+      if (!id && method === 'GET') return json(res, 200, artifactStore.listArtifacts());
+      if (id) {
+        const a = artifactStore.getArtifact(id);
+        if (!a) throw new HttpError(404, 'Artifact not found');
+        if (!sub && method === 'GET') return json(res, 200, a);
+        if (!sub && method === 'DELETE') {
+          artifactStore.deleteArtifact(id);
+          broadcast('artifacts', { deleted: id });
+          res.writeHead(204).end();
+          return;
+        }
+        if (sub === 'revert' && method === 'POST') {
+          if (!artifactStore.revertArtifact(id)) throw new HttpError(409, 'There is no earlier version to go back to.');
+          broadcast('artifacts', {});
+          return json(res, 200, artifactStore.getArtifact(id));
+        }
+        if (sub === 'data' && method === 'POST') {
+          const b = await readBody(req);
+          const key = b.key;
+          const needKey = () => {
+            if (typeof key !== 'string' || !key) throw new HttpError(400, 'key must be a non-empty string');
+            return key;
+          };
+          try {
+            if (b.op === 'get') return json(res, 200, { value: artifactStore.getData(id, needKey()) });
+            if (b.op === 'all') return json(res, 200, { value: artifactStore.allData(id) });
+            if (b.op === 'remove') {
+              artifactStore.removeData(id, needKey());
+              return json(res, 200, { value: null });
+            }
+            if (b.op === 'set') {
+              artifactStore.setData(id, needKey(), b.value);
+              return json(res, 200, { value: null });
+            }
+          } catch (e) {
+            if (e instanceof HttpError) throw e;
+            throw new HttpError(400, (e as Error).message);
+          }
+          throw new HttpError(400, 'op must be get, set, remove or all');
         }
       }
     }
