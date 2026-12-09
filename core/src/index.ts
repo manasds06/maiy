@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { SdkBridge } from './agent.ts';
 import { config } from './config.ts';
 import { Store } from './db.ts';
+import { sdkExtractor } from './extract.ts';
 import { createApp } from './server.ts';
 
 if (process.env.ANTHROPIC_API_KEY) {
@@ -10,7 +11,7 @@ if (process.env.ANTHROPIC_API_KEY) {
 
 const store = new Store(join(config.dataDir, 'personal-agent.db'));
 const bridge = new SdkBridge({ workspaceDir: config.workspaceDir });
-const server = createApp({ store, bridge, webDist: config.webDist });
+const server = createApp({ store, bridge, webDist: config.webDist, extract: sdkExtractor });
 
 server.listen(config.port, config.host, () => {
   console.log(`maiy is running at http://${config.host}:${config.port}`);

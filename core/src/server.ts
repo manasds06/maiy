@@ -2,16 +2,23 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { readFile } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AgentBridge, TurnEvent } from './agent.ts';
-import { EFFORTS, MODELS } from './config.ts';
-import type { Agent, AppSettings, Store } from './db.ts';
+import type { AgentBridge, MemoryTools, TurnEvent, TurnRequest } from './agent.ts';
+import { EFFORTS, MODELS, PHASE1_TOOLS } from './config.ts';
+import { GENERAL_AGENT_ID, MEMORY_CATEGORIES, type Agent, type AppSettings, type MemoryNote, type Message, type Store } from './db.ts';
+import { MemoryScheduler, type Extractor } from './memory.ts';
 
 export interface AppDeps {
   store: Store;
   bridge: AgentBridge;
   /** Directory of the built web UI; omitted in tests. */
   webDist?: URL;
+  /** Looks for lasting facts in chats; omitted = no automatic memory. */
+  extract?: Extractor;
+  /** Quiet time before looking for facts (default 90 s). */
+  extractDelayMs?: number;
 }
+
+const INCOGNITO = 'incognito';
 
 class HttpError extends Error {
   status: number;
@@ -73,8 +80,89 @@ const str = (v: unknown, field: string, max = 100_000) => {
   return v;
 };
 
-export function createApp({ store, bridge, webDist }: AppDeps): Server & { warmAgent: (a: Agent) => void } {
+type SseSend = (event: string, data: unknown) => void;
+
+function openSse(res: ServerResponse): SseSend {
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+  });
+  res.flushHeaders();
+  return (event, data) => {
+    if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+}
+
+const memoryText = (v: unknown, field = 'content') => {
+  const t = str(v, field, 2000).trim();
+  if (!t) throw new HttpError(400, `${field} is empty`);
+  if (t.length > 300) throw new HttpError(400, `${field} is too long (300 characters at most)`);
+  return t;
+};
+
+export function createApp({ store, bridge, webDist, extract, extractDelayMs }: AppDeps): Server & {
+  warmAgent: (a: Agent) => void;
+  scheduler?: MemoryScheduler;
+} {
   const running = new Set<string>();
+
+  // Pages listening for memory news (notes that arrive after a reply, Memory page refreshes).
+  const listeners = new Set<SseSend>();
+  const broadcast: SseSend = (event, data) => {
+    for (const send of listeners) send(event, data);
+  };
+
+  const scheduler = extract
+    ? new MemoryScheduler({
+        store,
+        extract,
+        delayMs: extractDelayMs,
+        isBusy: (agentId) => running.has(agentId),
+        onChanges: (agentId, messageId, notes) => {
+          broadcast('notes', { agentId, messageId, notes });
+          broadcast('memory', {});
+        },
+      })
+    : undefined;
+
+  /** Memory tools for one turn of one agent; changes are collected for the reply's notes. */
+  const memoryTools = (agent: Agent, collected: MemoryNote[], send: SseSend): MemoryTools => {
+    const noted = (note: MemoryNote | undefined) => {
+      if (!note) return;
+      collected.push(note);
+      send('memory', { notes: [note] });
+      broadcast('memory', {});
+    };
+    const clean = (c: string) => c.trim().slice(0, 300);
+    return {
+      save(category, content) {
+        if (!MEMORY_CATEGORIES.includes(category) || !clean(content)) return 'Not saved: give a category and a short sentence.';
+        const { memory, note } = store.saveMemory({ category, content: clean(content), agentId: agent.id });
+        noted(note);
+        return `Saved (id: ${memory.id}).`;
+      },
+      update(id, content) {
+        if (!clean(content)) return 'Not updated: the new text is empty.';
+        const r = store.updateMemory(id, clean(content), { agentId: agent.id });
+        if (!r) return `No memory with id ${id}.`;
+        noted(r.note);
+        return 'Updated.';
+      },
+      forget(id) {
+        const note = store.forgetMemory(id, { agentId: agent.id });
+        if (!note) return `No memory with id ${id}.`;
+        noted(note);
+        return 'Forgotten.';
+      },
+    };
+  };
+
+  const noTools: MemoryTools = { save: () => '', update: () => '', forget: () => '' };
+
+  // Incognito: one temporary chat kept only in memory.
+  let incognito: Pick<Message, 'role' | 'content'>[] = [];
 
   const idleMs = (s: AppSettings) => Math.max(1, s.idleMinutes) * 60_000;
 
@@ -88,13 +176,14 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server & { warmA
   const warmAgent = (agent: Agent) => {
     const s = store.getSettings();
     const thread = store.threadFor(agent.id);
-    if (thread.sdkSessionId) bridge.warm({ conversationId: thread.id, sessionId: thread.sdkSessionId, agent, keepWarm: s.keepWarm, idleMs: idleMs(s) });
+    const memory = { entries: store.listMemories(), tools: noTools };
+    if (thread.sdkSessionId) bridge.warm({ conversationId: thread.id, sessionId: thread.sdkSessionId, agent, keepWarm: s.keepWarm, idleMs: idleMs(s), memory });
     else bridge.warmSpare(agent, s.keepWarm);
   };
 
   /** Used when Claude has lost an agent's session: replay the recent part of the thread as context. */
-  function recapPrompt(conversationId: string, text: string, excludeId: string) {
-    const recent = store.pageMessages(conversationId, { limit: 21 }).messages.filter((m) => m.id !== excludeId && m.content);
+  function recapPrompt(recent: Pick<Message, 'role' | 'content'>[], text: string) {
+    recent = recent.filter((m) => m.content);
     let recap = recent.map((m) => `${m.role === 'user' ? 'User' : 'You'}: ${m.content}`).join('\n\n');
     if (recap.length > 8000) recap = `…${recap.slice(-8000)}`;
     if (!recap) return text;
@@ -118,26 +207,25 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server & { warmA
     const thread = store.threadFor(agent.id);
     const settings = store.getSettings();
     const userMsg = store.addMessage({ conversationId: thread.id, role: 'user', content: text });
-
-    res.writeHead(200, {
-      'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-store',
-      connection: 'keep-alive',
-      'x-accel-buffering': 'no',
-    });
-    res.flushHeaders();
-    const send = (event: string, data: unknown) => {
-      if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    };
+    const send = openSse(res);
     send('start', { userMessage: userMsg });
+    const notes: MemoryNote[] = [];
 
     try {
-      const turn = { conversationId: thread.id, agent, keepWarm: settings.keepWarm, idleMs: idleMs(settings) };
+      const turn = {
+        conversationId: thread.id,
+        agent,
+        keepWarm: settings.keepWarm,
+        idleMs: idleMs(settings),
+        memory: { entries: store.listMemories(), tools: memoryTools(agent, notes, send) },
+      };
       const onEvent = (e: TurnEvent) => send(e.type, e);
       let result = await bridge.runTurn({ ...turn, sessionId: thread.sdkSessionId, prompt: text }, onEvent);
       if (result.error?.code === 'session_missing') {
         store.setSessionId(thread.id, null);
-        result = await bridge.runTurn({ ...turn, sessionId: null, prompt: recapPrompt(thread.id, text, userMsg.id) }, onEvent);
+        const recent = store.pageMessages(thread.id, { limit: 21 }).messages.filter((m) => m.id !== userMsg.id);
+        turn.memory.entries = store.listMemories();
+        result = await bridge.runTurn({ ...turn, sessionId: null, prompt: recapPrompt(recent, text) }, onEvent);
       }
       if (result.sessionId && result.sessionId !== store.getConversation(thread.id)?.sdkSessionId) store.setSessionId(thread.id, result.sessionId);
       const assistant =
@@ -150,13 +238,97 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server & { warmA
               error: result.error && result.error.code !== 'interrupted' ? result.error.message : null,
             })
           : null;
+      if (assistant && notes.length) {
+        store.attachChanges(notes.map((n) => n.id), assistant.id);
+        assistant.memory = notes;
+      }
       if (result.error) send('error', result.error);
       send('done', { message: assistant, timing: result.timing });
     } catch (e) {
       send('error', { code: 'unknown', message: (e as Error).message });
     } finally {
       res.end();
+      scheduler?.touch(agent.id);
     }
+  }
+
+  /** A chat that never reads or writes memory and is never stored. */
+  async function incognitoTurn(req: IncomingMessage, res: ServerResponse) {
+    const body = await readBody(req);
+    const text = str(body.text, 'text').trim();
+    if (!text) throw new HttpError(400, 'text is empty');
+    if (running.has(INCOGNITO)) throw new HttpError(409, 'Still answering');
+    running.add(INCOGNITO);
+    const general = store.getAgent(GENERAL_AGENT_ID)!;
+    const settings = store.getSettings();
+    const now = Date.now();
+    const fake = (role: Message['role'], content: string, extra: Partial<Message> = {}): Message => ({
+      id: `incognito-${role}-${now}-${Math.random().toString(36).slice(2)}`,
+      conversationId: INCOGNITO,
+      role,
+      content,
+      tools: [],
+      error: null,
+      createdAt: Date.now(),
+      memory: [],
+      ...extra,
+    });
+    const send = openSse(res);
+    send('start', { userMessage: fake('user', text) });
+    try {
+      // Claude keeps no copy, so if its process was unloaded, replay this chat.
+      const prompt = bridge.hasLive(INCOGNITO) || !incognito.length ? text : recapPrompt(incognito.slice(-20), text);
+      const turnReq: TurnRequest = {
+        conversationId: INCOGNITO,
+        sessionId: null,
+        agent: general,
+        prompt,
+        keepWarm: false,
+        idleMs: idleMs(settings),
+        ephemeral: true,
+      };
+      const result = await bridge.runTurn(turnReq, (e) => send(e.type, e));
+      incognito.push({ role: 'user', content: text });
+      if (result.text) incognito.push({ role: 'assistant', content: result.text });
+      const reply =
+        result.text || result.error
+          ? fake('assistant', result.text, { tools: result.tools, error: result.error && result.error.code !== 'interrupted' ? result.error.message : null })
+          : null;
+      if (result.error) send('error', result.error);
+      send('done', { message: reply, timing: result.timing });
+    } catch (e) {
+      send('error', { code: 'unknown', message: (e as Error).message });
+    } finally {
+      running.delete(INCOGNITO);
+      res.end();
+    }
+  }
+
+  function agentInput(b: Record<string, unknown>, isGeneral: boolean) {
+    const patch: Parameters<Store['updateAgent']>[1] = {};
+    if (b.name !== undefined) {
+      patch.name = str(b.name, 'name', 100).trim();
+      if (!patch.name) throw new HttpError(400, 'Give the agent a name');
+    }
+    if (b.icon !== undefined) patch.icon = str(b.icon, 'icon', 16).trim() || '✦';
+    if (b.instructions !== undefined) patch.instructions = str(b.instructions, 'instructions', 20_000);
+    if (b.personality !== undefined) patch.personality = str(b.personality, 'personality', 5_000);
+    if (b.model !== undefined) {
+      patch.model = str(b.model, 'model', 100);
+      if (!MODELS.some((m) => m.id === patch.model)) throw new HttpError(400, 'Unknown model');
+    }
+    if (b.effort !== undefined) {
+      if (!EFFORTS.includes(b.effort as never)) throw new HttpError(400, 'Invalid effort');
+      patch.effort = b.effort as (typeof EFFORTS)[number];
+    }
+    if (b.allowedTools !== undefined) {
+      if (!Array.isArray(b.allowedTools) || b.allowedTools.some((t) => !PHASE1_TOOLS.includes(t as string))) {
+        throw new HttpError(400, `allowedTools can only include ${PHASE1_TOOLS.join(', ')}`);
+      }
+      // General can do everything; other agents keep the abilities they're given, in a stable order.
+      patch.allowedTools = isGeneral ? [...PHASE1_TOOLS] : PHASE1_TOOLS.filter((t) => (b.allowedTools as string[]).includes(t));
+    }
+    return patch;
   }
 
   async function route(req: IncomingMessage, res: ServerResponse) {
@@ -208,8 +380,76 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server & { warmA
       }
     }
 
+    if (resource === 'events' && method === 'GET') {
+      const send = openSse(res);
+      listeners.add(send);
+      const ping = setInterval(() => res.write(': ping\n\n'), 25_000);
+      ping.unref();
+      req.on('close', () => {
+        clearInterval(ping);
+        listeners.delete(send);
+      });
+      send('hello', {});
+      return;
+    }
+
+    if (resource === 'memory') {
+      if (!id) {
+        if (method === 'GET') return json(res, 200, store.listMemories());
+        if (method === 'DELETE') {
+          store.forgetEverything();
+          broadcast('memory', {});
+          res.writeHead(204).end();
+          return;
+        }
+      } else if (id === 'changes' && sub && parts[4] === 'undo' && method === 'POST') {
+        if (!store.undoChange(sub)) throw new HttpError(404, 'Not found');
+        broadcast('memory', {});
+        return json(res, 200, { note: store.getNote(sub) });
+      } else {
+        if (!store.getMemory(id)) throw new HttpError(404, 'Memory not found');
+        if (method === 'PATCH') {
+          const b = await readBody(req);
+          const r = store.updateMemory(id, memoryText(b.content), { record: false });
+          broadcast('memory', {});
+          return json(res, 200, r!.memory);
+        }
+        if (method === 'DELETE') {
+          store.deleteMemory(id);
+          broadcast('memory', {});
+          res.writeHead(204).end();
+          return;
+        }
+      }
+    }
+
+    if (resource === 'incognito') {
+      if (id === 'messages' && method === 'POST') return incognitoTurn(req, res);
+      if (!id && method === 'DELETE') {
+        bridge.forget(INCOGNITO);
+        incognito = [];
+        res.writeHead(204).end();
+        return;
+      }
+    }
+
     if (resource === 'agents') {
       if (!id) {
+        if (method === 'POST') {
+          const b = await readBody(req);
+          if (b.name === undefined) throw new HttpError(400, 'Give the agent a name');
+          const input = agentInput(b, false);
+          const agent = store.createAgent({
+            name: input.name!,
+            icon: input.icon ?? '✦',
+            instructions: input.instructions ?? '',
+            personality: input.personality ?? '',
+            allowedTools: input.allowedTools ?? [...PHASE1_TOOLS],
+            model: input.model ?? store.getAgent(GENERAL_AGENT_ID)!.model,
+            effort: input.effort ?? 'low',
+          });
+          return json(res, 201, agent);
+        }
         if (method === 'GET') {
           return json(
             res,
@@ -224,16 +464,16 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server & { warmA
         const agent = getAgentOr404(id);
         if (!sub && method === 'PATCH') {
           const b = await readBody(req);
-          const patch: Parameters<Store['updateAgent']>[1] = {};
-          if (b.name !== undefined) patch.name = str(b.name, 'name', 100).trim() || 'Agent';
-          if (b.icon !== undefined) patch.icon = str(b.icon, 'icon', 8);
-          if (b.instructions !== undefined) patch.instructions = str(b.instructions, 'instructions', 20_000);
-          if (b.model !== undefined) patch.model = str(b.model, 'model', 100);
-          if (b.effort !== undefined) {
-            if (!EFFORTS.includes(b.effort as never)) throw new HttpError(400, 'Invalid effort');
-            patch.effort = b.effort as (typeof EFFORTS)[number];
-          }
-          return json(res, 200, store.updateAgent(id, patch));
+          return json(res, 200, store.updateAgent(id, agentInput(b, agent.id === GENERAL_AGENT_ID)));
+        }
+        if (!sub && method === 'DELETE') {
+          if (agent.id === GENERAL_AGENT_ID) throw new HttpError(400, 'General can’t be deleted');
+          if (running.has(agent.id)) throw new HttpError(409, `${agent.name} is still answering`);
+          bridge.forget(store.threadFor(agent.id).id);
+          scheduler?.cancel(agent.id);
+          store.deleteAgent(agent.id);
+          res.writeHead(204).end();
+          return;
         }
         if (sub === 'messages') {
           const thread = store.threadFor(agent.id);
@@ -311,5 +551,6 @@ export function createApp({ store, bridge, webDist }: AppDeps): Server & { warmA
       else res.end();
     });
   });
-  return Object.assign(server, { warmAgent });
+  server.on('close', () => scheduler?.stop());
+  return Object.assign(server, { warmAgent, scheduler });
 }
