@@ -4,6 +4,7 @@ import { config } from './config.ts';
 import { Store } from './db.ts';
 import { sdkExtractor } from './extract.ts';
 import { createApp } from './server.ts';
+import { macNotifier } from './notify.ts';
 
 if (process.env.ANTHROPIC_API_KEY) {
   console.warn('Note: ANTHROPIC_API_KEY is set in your shell. Personal Agent ignores it and uses your Claude subscription sign-in.');
@@ -11,7 +12,7 @@ if (process.env.ANTHROPIC_API_KEY) {
 
 const store = new Store(join(config.dataDir, 'personal-agent.db'));
 const bridge = new SdkBridge({ workspaceDir: config.workspaceDir });
-const server = createApp({ store, bridge, webDist: config.webDist, extract: sdkExtractor });
+const server = createApp({ store, bridge, webDist: config.webDist, extract: sdkExtractor, notify: macNotifier, startJobs: true });
 
 server.listen(config.port, config.host, () => {
   console.log(`maiy is running at http://${config.host}:${config.port}`);

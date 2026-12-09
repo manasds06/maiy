@@ -6,6 +6,9 @@ import type { AgentBridge, MemoryTools, TurnEvent, TurnRequest } from './agent.t
 import { ALL_ABILITIES, EFFORTS, MODELS, WEB_ABILITIES } from './config.ts';
 import { GENERAL_AGENT_ID, MEMORY_CATEGORIES, type Agent, type AppSettings, type MemoryNote, type Message, type Store } from './db.ts';
 import { MemoryScheduler, type Extractor } from './memory.ts';
+import { TaskStore } from './db-tasks.ts';
+import { Jobs } from './jobs.ts';
+import type { Notifier } from './notify.ts';
 
 export interface AppDeps {
   store: Store;
@@ -16,6 +19,10 @@ export interface AppDeps {
   extract?: Extractor;
   /** Quiet time before looking for facts (default 90 s). */
   extractDelayMs?: number;
+  /** Mac notifications; omitted = none. */
+  notify?: Notifier;
+  /** Run background jobs on a timer (the real app); tests call jobs.tick() themselves. */
+  startJobs?: boolean;
 }
 
 const INCOGNITO = 'incognito';
@@ -102,9 +109,10 @@ const memoryText = (v: unknown, field = 'content') => {
   return t;
 };
 
-export function createApp({ store, bridge, webDist, extract, extractDelayMs }: AppDeps): Server & {
+export function createApp({ store, bridge, webDist, extract, extractDelayMs, notify, startJobs }: AppDeps): Server & {
   warmAgent: (a: Agent) => void;
   scheduler?: MemoryScheduler;
+  jobs: Jobs;
 } {
   const running = new Set<string>();
 
@@ -126,6 +134,10 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
         },
       })
     : undefined;
+
+  const taskStore = new TaskStore(store);
+  const jobs = new Jobs({ store, tasks: taskStore, bridge, notify: notify ?? (() => {}), emit: (e, d) => broadcast(e, d) });
+  if (startJobs) jobs.start();
 
   /** Memory tools for one turn of one agent; changes are collected for the reply's notes. */
   const memoryTools = (agent: Agent, collected: MemoryNote[], send: SseSend): MemoryTools => {
@@ -225,9 +237,11 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
         keepWarm: settings.keepWarm,
         idleMs: idleMs(settings),
         memory: { entries: store.listMemories(), tools: memoryTools(agent, notes, send) },
+        tasks: jobs.toolsFor(agent),
       };
       const onEvent = (e: TurnEvent) => send(e.type, e);
-      let result = await bridge.runTurn({ ...turn, sessionId: thread.sdkSessionId, prompt: text }, onEvent);
+      const posted = jobs.takePosted(agent.id);
+      let result = await bridge.runTurn({ ...turn, sessionId: thread.sdkSessionId, prompt: posted ? `${posted}\n\n${text}` : text }, onEvent);
       if (result.error?.code === 'session_missing') {
         store.setSessionId(thread.id, null);
         const recent = store.pageMessages(thread.id, { limit: 21 }).messages.filter((m) => m.id !== userMsg.id);
@@ -385,6 +399,15 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
           if (!['system', 'light', 'dark'].includes(b.theme as string)) throw new HttpError(400, 'Invalid theme');
           patch.theme = b.theme as AppSettings['theme'];
         }
+        if (b.briefs !== undefined) {
+          const v = b.briefs as Record<string, unknown> | null;
+          const time = (t: unknown) => t === null || (typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(t));
+          if (!v || typeof v !== 'object' || !time(v.morning) || !time(v.evening)) {
+            throw new HttpError(400, 'briefs must be { morning, evening }, each "HH:MM" or null');
+          }
+          patch.briefs = { morning: v.morning as string | null, evening: v.evening as string | null };
+        }
+        if (b.nudges !== undefined) patch.nudges = Boolean(b.nudges);
         const s = store.updateSettings(patch);
         if (!s.keepWarm) for (const a of store.listAgents()) bridge.warmSpare(a, false);
         else if (patch.keepWarm) for (const a of store.listAgents()) warmAgent(a);
@@ -436,6 +459,33 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
         }
       }
     }
+
+    if (resource === 'tasks') {
+      if (!id && method === 'GET') return json(res, 200, { tasks: taskStore.listTasks(50), schedules: taskStore.listSchedules(), paused: jobs.paused });
+      if (!id && method === 'POST') {
+        const b = await readBody(req);
+        const agent = getAgentOr404(str(b.agentId, 'agentId', 100));
+        const prompt = str(b.prompt, 'prompt', 20_000).trim();
+        if (!prompt) throw new HttpError(400, 'prompt is empty');
+        const title = (b.title === undefined ? prompt.split('\n')[0] : str(b.title, 'title', 200)).trim().slice(0, 80) || 'Task';
+        return json(res, 201, jobs.startTask(agent.id, title, prompt, 'user'));
+      }
+      if (id) {
+        const task = taskStore.getTask(id);
+        if (!task) throw new HttpError(404, 'Task not found');
+        if (!sub && method === 'GET') return json(res, 200, task);
+        if (sub === 'stop' && method === 'POST') return json(res, 200, { stopped: jobs.stopTask(id) });
+      }
+    }
+
+    if (resource === 'schedules' && id && method === 'DELETE') {
+      if (!taskStore.deleteSchedule(id)) throw new HttpError(404, 'Schedule not found');
+      broadcast('schedules', null);
+      res.writeHead(204).end();
+      return;
+    }
+
+    if (resource === 'journal' && !id && method === 'GET') return json(res, 200, taskStore.listJournal(60));
 
     if (resource === 'incognito') {
       if (id === 'messages' && method === 'POST') return incognitoTurn(req, res);
@@ -565,6 +615,9 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
       else res.end();
     });
   });
-  server.on('close', () => scheduler?.stop());
-  return Object.assign(server, { warmAgent, scheduler });
+  server.on('close', () => {
+    scheduler?.stop();
+    jobs.stop();
+  });
+  return Object.assign(server, { warmAgent, scheduler, jobs });
 }
