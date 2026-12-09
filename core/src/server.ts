@@ -163,6 +163,13 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
 
   // Incognito: one temporary chat kept only in memory.
   let incognito: Pick<Message, 'role' | 'content'>[] = [];
+  // Bumped whenever the incognito chat is thrown away, so a reply still running from it isn't kept.
+  let incognitoGen = 0;
+  const dropIncognito = () => {
+    incognitoGen++;
+    bridge.forget(INCOGNITO);
+    incognito = [];
+  };
 
   const idleMs = (s: AppSettings) => Math.max(1, s.idleMinutes) * 60_000;
 
@@ -258,6 +265,9 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
     const text = str(body.text, 'text').trim();
     if (!text) throw new HttpError(400, 'text is empty');
     if (running.has(INCOGNITO)) throw new HttpError(409, 'Still answering');
+    // The page says when it starts a new incognito chat (also after a reload): forget any old one.
+    if (body.fresh === true) dropIncognito();
+    const gen = incognitoGen;
     running.add(INCOGNITO);
     const general = store.getAgent(GENERAL_AGENT_ID)!;
     const settings = store.getSettings();
@@ -288,8 +298,10 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
         ephemeral: true,
       };
       const result = await bridge.runTurn(turnReq, (e) => send(e.type, e));
-      incognito.push({ role: 'user', content: text });
-      if (result.text) incognito.push({ role: 'assistant', content: result.text });
+      if (gen === incognitoGen) {
+        incognito.push({ role: 'user', content: text });
+        if (result.text) incognito.push({ role: 'assistant', content: result.text });
+      } else bridge.forget(INCOGNITO); // left while it was answering
       const reply =
         result.text || result.error
           ? fake('assistant', result.text, { tools: result.tools, error: result.error && result.error.code !== 'interrupted' ? result.error.message : null })
@@ -427,8 +439,7 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs }: A
       if (id === 'messages' && method === 'POST') return incognitoTurn(req, res);
       if (id === 'stop' && method === 'POST') return json(res, 200, { stopped: await bridge.interrupt(INCOGNITO) });
       if (!id && method === 'DELETE') {
-        bridge.forget(INCOGNITO);
-        incognito = [];
+        dropIncognito();
         res.writeHead(204).end();
         return;
       }

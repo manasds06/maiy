@@ -202,4 +202,33 @@ describe('incognito', () => {
     expect(r.status).toBe(200);
     expect(r.body).toEqual({ stopped: true });
   });
+
+  it('a new incognito chat starts clean, even after a reload', async () => {
+    await call('POST', '/api/incognito/messages', { text: 'old secret' });
+    bridge.live.add('incognito');
+    await call('POST', '/api/incognito/messages', { text: 'new chat', fresh: true });
+    expect(bridge.forgotten).toContain('incognito');
+    bridge.live.clear();
+    await call('POST', '/api/incognito/messages', { text: 'follow-up' });
+    expect(bridge.calls.at(-1)!.prompt).toContain('User: new chat');
+    expect(bridge.calls.at(-1)!.prompt).not.toContain('old secret');
+  });
+
+  it('a reply that finishes after leaving is not kept', async () => {
+    let release!: () => void;
+    bridge.next = async () => {
+      await new Promise<void>((r) => (release = r));
+      return { sessionId: null, text: 'late reply', tools: [] };
+    };
+    const pending = call('POST', '/api/incognito/messages', { text: 'leaving soon', fresh: true });
+    await sleep(20);
+    await call('DELETE', '/api/incognito');
+    bridge.forgotten = [];
+    release();
+    await pending;
+    expect(bridge.forgotten).toContain('incognito');
+    bridge.next = defaultNext;
+    await call('POST', '/api/incognito/messages', { text: 'next' });
+    expect(bridge.calls.at(-1)!.prompt).toBe('next');
+  });
 });

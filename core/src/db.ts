@@ -139,6 +139,9 @@ const toNote = (r: Row): MemoryNote => ({
   undone: Boolean(r.undone),
 });
 
+/** Memories are single lines: no line breaks that could pose as extra entries in a prompt. */
+const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim();
+
 export class Store {
   readonly db: DatabaseSync;
   private readonly path: string;
@@ -205,6 +208,8 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS memory_changes_message ON memory_changes(message_id);
       CREATE INDEX IF NOT EXISTS memory_changes_memory ON memory_changes(memory_id);
+      -- Facts the user deleted recently, so the fact finder doesn't save them straight back. Kept 1 day.
+      CREATE TABLE IF NOT EXISTS memory_deleted (content TEXT NOT NULL, created_at INTEGER NOT NULL);
       PRAGMA user_version = 2;
     `);
   }
@@ -250,6 +255,7 @@ export class Store {
     `);
     if (startVersion < 1) this.migrateToV1();
     if (startVersion < 2) this.migrateToV2();
+    this.db.exec('CREATE TABLE IF NOT EXISTS memory_deleted (content TEXT NOT NULL, created_at INTEGER NOT NULL)');
     const now = Date.now();
     this.db
       .prepare(
@@ -328,6 +334,8 @@ export class Store {
     const t = this.threadFor(agentId);
     this.db.prepare('DELETE FROM messages WHERE conversation_id = ?').run(t.id);
     this.setSessionId(t.id, null);
+    // Message rowids can be reused after a delete, so start checking for facts from the beginning again.
+    this.setMemoryCheckpoint(t.id, 0);
   }
 
   setSessionId(id: string, sessionId: string | null) {
@@ -415,6 +423,7 @@ export class Store {
   }
 
   saveMemory(input: { category: MemoryCategory; content: string; agentId: string | null; messageId?: string | null }): { memory: Memory; note: MemoryNote } {
+    input = { ...input, content: oneLine(input.content) };
     const id = randomUUID();
     const now = Date.now();
     this.db
@@ -427,6 +436,7 @@ export class Store {
   updateMemory(id: string, content: string, opts: ChangeOpts = {}): { memory: Memory; note?: MemoryNote } | undefined {
     const before = this.getMemory(id);
     if (!before) return undefined;
+    content = oneLine(content);
     this.db.prepare('UPDATE memories SET content = ?, updated_at = ? WHERE id = ?').run(content, Date.now(), id);
     const note = opts.record === false ? undefined : this.recordChange(before, 'updated', content, before.content, opts);
     return { memory: this.getMemory(id)!, note };
@@ -443,12 +453,27 @@ export class Store {
 
   /** Delete from the Memory page: the memory and every note about it. */
   deleteMemory(id: string) {
+    const m = this.getMemory(id);
+    const now = Date.now();
+    this.db.prepare('DELETE FROM memory_deleted WHERE created_at < ?').run(now - 86_400_000);
+    if (m) this.db.prepare('INSERT INTO memory_deleted (content, created_at) VALUES (?, ?)').run(m.content, now);
     this.db.prepare('DELETE FROM memories WHERE id = ?').run(id);
     this.db.prepare('DELETE FROM memory_changes WHERE memory_id = ?').run(id);
   }
 
+  /** Facts the user deleted in the last day. */
+  recentlyDeleted(): string[] {
+    return (this.db.prepare('SELECT content FROM memory_deleted WHERE created_at >= ?').all(Date.now() - 86_400_000) as { content: string }[]).map((r) => r.content);
+  }
+
+  /** Forget everything, and don't read the chats so far for facts again. */
   forgetEverything() {
-    this.db.exec('DELETE FROM memories; DELETE FROM memory_changes;');
+    this.db.exec(`DELETE FROM memories; DELETE FROM memory_changes; DELETE FROM memory_deleted;
+      UPDATE conversations SET memory_checked_rowid = COALESCE((SELECT max(rowid) FROM messages WHERE conversation_id = conversations.id), 0);`);
+  }
+
+  hasMessage(id: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM messages WHERE id = ?').get(id));
   }
 
   /** Put a memory back the way it was before this change. Returns false if the change doesn't exist. */

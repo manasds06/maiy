@@ -75,11 +75,11 @@ export type StreamEvent =
   | { event: 'done'; data: { message: Message | null; timing?: { firstTokenMs?: number; totalMs: number; warm: string } } };
 
 /** POST a message and read the server-sent events from the response body. */
-export async function sendMessage(agentId: string, text: string, onEvent: (e: StreamEvent) => void) {
+export async function sendMessage(agentId: string, text: string, onEvent: (e: StreamEvent) => void, opts: { fresh?: boolean } = {}) {
   const r = await fetch(agentId === INCOGNITO ? '/api/incognito/messages' : `/api/agents/${agentId}/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify(opts.fresh ? { text, fresh: true } : { text }),
   });
   if (!r.ok || !r.body) {
     const data = await r.json().catch(() => ({}));

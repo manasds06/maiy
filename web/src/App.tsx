@@ -180,6 +180,8 @@ export function App() {
     if (inputRef.current) inputRef.current.style.height = 'auto';
     setStreamError(null);
     stickRef.current = true;
+    // The first message of an incognito chat on this page starts a new one on the server.
+    const fresh = target === INCOGNITO && !messages.some((m) => !m.id.startsWith('pending-'));
     const pending: Message = { id: `pending-${Date.now()}`, conversationId: '', role: 'user', content: text, tools: [], error: null, createdAt: Date.now() };
     setMessages((m) => [...m, pending]);
     setDraftFor(target, () => ({ text: '', tools: [], memory: [] }));
@@ -211,7 +213,7 @@ export function App() {
           if (e.data.message) appendMessages([e.data.message]);
           if (e.data.timing) console.info('[maiy] timing', e.data.timing);
         }
-      });
+      }, { fresh });
     } catch (err) {
       if (isActive()) setStreamError((err as Error).message);
     } finally {
