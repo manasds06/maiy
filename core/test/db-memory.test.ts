@@ -58,7 +58,7 @@ describe('memory', () => {
 
     const m = store.saveMemory({ category: 'project', content: 'Building a robot', agentId: null }).memory;
     const up = store.updateMemory(m.id, 'Building a small robot')!;
-    expect(store.undoChange(up.note.id)).toBe(true);
+    expect(store.undoChange(up.note!.id)).toBe(true);
     expect(store.getMemory(m.id)?.content).toBe('Building a robot');
 
     const f = store.forgetMemory(m.id)!;
