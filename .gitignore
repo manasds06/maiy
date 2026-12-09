@@ -45,3 +45,4 @@ mac/**/xcuserdata/
 mac/**/DerivedData/
 mac/**/*.xcuserstate
 mac/build/
+.superpowers/
