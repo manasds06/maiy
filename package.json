@@ -1,0 +1,16 @@
+{
+  "name": "personal-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A personal Claude agent for your Mac: fast chat now, memory and tasks next.",
+  "workspaces": ["core", "web"],
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "npm run build -w web --if-present && node core/src/index.ts",
+    "dev": "node scripts/dev.mjs",
+    "build": "npm run build -w web",
+    "test": "npm test -w core",
+    "test:smoke": "npm run test:smoke -w core",
+    "typecheck": "npm run typecheck -w core && npm run typecheck -w web"
+  }
+}
