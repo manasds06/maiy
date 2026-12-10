@@ -425,6 +425,7 @@ export function createApp({ store, bridge, webDist, extract, extractDelayMs, not
         'cache-control': 'no-cache',
         'content-security-policy': frameCsp(`http://${req.headers.host}`), // host was checked above
         'x-content-type-options': 'nosniff',
+        'x-dns-prefetch-control': 'off',
       });
       res.end(FRAME_HTML);
       return;

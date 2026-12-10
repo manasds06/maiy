@@ -264,6 +264,7 @@ export function App() {
     const pending: Message = { id: `pending-${Date.now()}`, conversationId: '', role: 'user', content: text, tools: [], error: null, createdAt: Date.now() };
     setMessages((m) => [...m, pending]);
     setDraftFor(target, () => ({ text: '', tools: [], memory: [] }));
+    const myArtifacts = new Set<string>(); // drafts this reply wrote, so ending it only tidies its own
     try {
       await sendMessage(target, text, (e) => {
         if (e.event === 'text') {
@@ -273,6 +274,7 @@ export function App() {
         } else if (e.event === 'artifact') {
           // An artifact being written: show it filling in beside the chat.
           const a = e.data;
+          myArtifacts.add(a.toolId);
           setPanel((p) => {
             const same = p && (p.toolId === a.toolId || (a.id && p.id === a.id));
             return { toolId: a.toolId, id: a.id ?? (same ? p.id : undefined), title: a.title ?? (same ? p.title : 'New artifact'), html: a.html, live: true, versions: same ? p.versions : undefined };
@@ -307,10 +309,16 @@ export function App() {
     } finally {
       setDraftFor(target, () => undefined);
       // A reply that stopped mid-artifact leaves the last saved version (or nothing) in the panel.
+      const mine = (p: PanelView | null) => Boolean(p?.live && p.toolId && myArtifacts.has(p.toolId));
       const p = panelRef.current;
-      if (p?.live) {
-        if (p.id) api.artifact(p.id).then((a) => setPanel(savedView(a))).catch(() => setPanel(null));
-        else setPanel(null);
+      if (mine(p) && p!.id) {
+        const toolId = p!.toolId;
+        api
+          .artifact(p!.id)
+          .then((a) => setPanel((cur) => (cur?.live && cur.toolId === toolId ? savedView(a) : cur)))
+          .catch(() => setPanel((cur) => (cur?.live && cur.toolId === toolId ? null : cur)));
+      } else {
+        setPanel((cur) => (mine(cur) && !cur!.id ? null : cur));
       }
       refreshAgents();
     }

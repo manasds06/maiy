@@ -389,6 +389,19 @@ describe('artifacts', () => {
     await bridge.shutdown();
   });
 
+  it('never shows a half-written id or title', async () => {
+    sdk.script.push([
+      ev({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu3', name: 'mcp__artifacts__update_artifact', input: {} } }),
+      json(0, '{"html":"<p>a</p>","id":"abc'),
+      ev({ type: 'content_block_stop', index: 0 }),
+      { type: 'result', subtype: 'success', is_error: false, result: '', session_id: 'S1' },
+    ]);
+    const events: Record<string, unknown>[] = [];
+    await bridge.runTurn(req({ memory: { entries: [], tools: memTools() }, artifacts: artTools() }), (e) => events.push(e as never));
+    for (const e of events.filter((x) => x.type === 'artifact')) expect(e.id).toBeUndefined();
+    await bridge.shutdown();
+  });
+
   it('an update streams with the artifact’s id', async () => {
     sdk.script.push([
       ev({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu2', name: 'mcp__artifacts__update_artifact', input: {} } }),

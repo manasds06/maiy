@@ -4,6 +4,11 @@
  * Never throws; an escape that has only partly arrived is left out until the rest comes.
  */
 export function partialString(json: string, field: string): string | undefined {
+  return partialField(json, field)?.value;
+}
+
+/** Like partialString, and says whether the string has fully arrived. */
+export function partialField(json: string, field: string): { value: string; done: boolean } | undefined {
   let i = 0;
   const n = json.length;
   const ws = () => {
@@ -74,7 +79,7 @@ export function partialString(json: string, field: string): string | undefined {
     i++;
     ws();
     if (i >= n) return undefined;
-    if (key.value === field) return json[i] === '"' ? str().value : undefined;
+    if (key.value === field) return json[i] === '"' ? str() : undefined;
     if (!skip()) return undefined;
     ws();
     if (json[i] !== ',') return undefined;

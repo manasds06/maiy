@@ -36,7 +36,8 @@ export function ArtifactFrame({ view, title }: { view: PanelView; title: string 
     // A saved artifact starts with what it saved last time (its localStorage lives there too).
     let data: unknown = {};
     if (v.id && !v.live) data = (await api.artifactData(v.id, 'all').catch(() => ({ value: {} }))).value;
-    if (latest.current !== v) return; // something newer arrived meanwhile
+    const now = latest.current;
+    if (now.id !== v.id || now.html !== v.html || now.live !== v.live) return; // something newer arrived meanwhile
     ref.current?.contentWindow?.postMessage({ type: 'render', html: v.html, live: v.live, data }, '*');
   };
 
@@ -76,7 +77,7 @@ export function ArtifactFrame({ view, title }: { view: PanelView; title: string 
     };
   }, []);
 
-  return <iframe ref={ref} className="artifact-frame" title={title} src="/artifact-frame" sandbox="allow-scripts allow-modals allow-forms" />;
+  return <iframe ref={ref} className="artifact-frame" title={title} src="/artifact-frame" sandbox="allow-scripts allow-forms" />;
 }
 
 /** The panel beside the chat. */
@@ -162,8 +163,12 @@ export function ArtifactsPage({
 
   const remove = async (a: ArtifactInfo) => {
     if (!confirm(`Delete “${a.title}” and everything it saved? This can’t be undone.`)) return;
-    await api.deleteArtifact(a.id);
-    onOpenId(null);
+    try {
+      await api.deleteArtifact(a.id);
+      onOpenId(null);
+    } catch (e) {
+      setError((e as Error).message);
+    }
   };
   const undo = async () => {
     if (!open) return;

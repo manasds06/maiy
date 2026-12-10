@@ -8,6 +8,21 @@
  * decides which artifact they belong to.
  */
 function boot() {
+  // WebRTC can reach the network whatever the frame's policy says, so take it away before any
+  // artifact code runs. The window survives document.open, so this holds for every render.
+  for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'RTCIceCandidate', 'RTCSessionDescription', 'RTCRtpSender', 'RTCRtpReceiver']) {
+    try {
+      Object.defineProperty(window, name, {
+        value: function () {
+          throw new Error('Network access is off in artifacts.');
+        },
+        configurable: false,
+        writable: false,
+      });
+    } catch {
+      /* already locked by an earlier render */
+    }
+  }
   const P = window.parent;
   const self = `<script>(${boot.toString()})()<\/script>`;
   // Kept on the window, which survives document.open, so a re-render never doubles up.
@@ -19,6 +34,9 @@ function boot() {
       /** localStorage contents for this render (kept in maiy as "ls:" keys), and whether it's a draft. */
       store?: Record<string, string>;
       live?: boolean;
+      /** localStorage writes waiting to be saved (null = remove), sent together every 300 ms. */
+      pending?: Record<string, string | null>;
+      timer?: ReturnType<typeof setTimeout>;
     };
     maiy?: unknown;
   };
@@ -29,6 +47,10 @@ function boot() {
     if (e.source !== P) return;
     const d = (e.data ?? {}) as { type?: string; html?: string; rid?: number; ok?: boolean; value?: unknown; error?: string; live?: boolean; data?: Record<string, unknown> };
     if (d.type === 'render' && typeof d.html === 'string') {
+      if (st.timer !== undefined) {
+        clearTimeout(st.timer);
+        flush();
+      }
       st.live = Boolean(d.live);
       st.store = {};
       for (const [k, v] of Object.entries(d.data ?? {})) if (k.startsWith('ls:') && typeof v === 'string') st.store[k.slice(3)] = v;
@@ -58,8 +80,16 @@ function boot() {
   // localStorage is blocked in a sandbox, so give the artifact one that is kept in its maiy data.
   // A draft that is still being written keeps changes in memory only.
   const mem = (st.store ??= {});
+  const flush = () => {
+    const p = st.pending ?? {};
+    st.pending = {};
+    st.timer = undefined;
+    for (const [k, v] of Object.entries(p)) (v === null ? call('remove', `ls:${k}`) : call('set', `ls:${k}`, v)).catch(() => {});
+  };
   const keep = (op: string, k: string, v?: string) => {
-    if (!st.live) call(op, `ls:${k}`, v).catch(() => {});
+    if (st.live) return;
+    (st.pending ??= {})[k] = op === 'remove' ? null : (v ?? '');
+    st.timer ??= setTimeout(flush, 300);
   };
   const storage = {
     getItem: (k: string) => (Object.prototype.hasOwnProperty.call(mem, String(k)) ? mem[String(k)] : null),
@@ -84,7 +114,10 @@ function boot() {
   } catch {
     /* keep going without it */
   }
-  if (first) P.postMessage({ type: 'maiy-ready' }, '*');
+  if (first) {
+    addEventListener('pagehide', flush);
+    P.postMessage({ type: 'maiy-ready' }, '*');
+  }
 }
 
 export const FRAME_HTML = `<!doctype html><meta charset="utf-8"><script>(${boot.toString()})()</script>`;
@@ -102,5 +135,5 @@ export const frameCsp = (pageOrigin: string) => [
   "form-action 'none'",
   "base-uri 'none'",
   `frame-ancestors ${pageOrigin}`,
-  'sandbox allow-scripts allow-modals allow-forms',
+  'sandbox allow-scripts allow-forms',
 ].join('; ');

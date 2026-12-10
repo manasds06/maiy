@@ -128,7 +128,8 @@ describe('artifacts API', () => {
     expect(r.status).toBe(200);
     const csp = r.headers.get('content-security-policy')!;
     expect(csp).toMatch(/connect-src 'none'/);
-    expect(csp).toMatch(/sandbox allow-scripts allow-modals allow-forms/);
+    expect(csp).toMatch(/sandbox allow-scripts allow-forms(;|$)/); // no modals: alert loops or fake password prompts
+    expect(r.headers.get('x-dns-prefetch-control')).toBe('off');
     expect(csp).toMatch(/form-action 'none'/); // forms work in the page but can't send anything
     // A sandboxed frame has an opaque origin, so 'self' would never match maiy's page: name it.
     expect(csp).toContain(`frame-ancestors ${base}`);
