@@ -1,7 +1,8 @@
 /**
  * The page inside an artifact's sandboxed iframe. It has no content of its own: the maiy page sends
  * the artifact's HTML with postMessage and this bootstrap writes it into the document, putting itself
- * back in first so the next update and the `maiy` data helpers keep working.
+ * back in first so the `maiy` data helpers keep working. Each frame draws once; for the next version
+ * the page loads a fresh frame (a window's global scope outlives document.open).
  *
  * The frame is sandboxed (scripts only, no same-origin), so it has an opaque origin and can't reach
  * maiy's API or storage; its CSP also blocks all network. Data calls go to the parent page, which
@@ -37,6 +38,8 @@ function boot() {
       /** localStorage writes waiting to be saved (null = remove), sent together every 300 ms. */
       pending?: Record<string, string | null>;
       timer?: ReturnType<typeof setTimeout>;
+      /** Set once this window has drawn an artifact. */
+      done?: boolean;
     };
     maiy?: unknown;
   };
@@ -47,6 +50,10 @@ function boot() {
     if (e.source !== P) return;
     const d = (e.data ?? {}) as { type?: string; html?: string; rid?: number; ok?: boolean; value?: unknown; error?: string; live?: boolean; data?: Record<string, unknown> };
     if (d.type === 'render' && typeof d.html === 'string') {
+      // document.open keeps the window and its global scope, so a second render would hit
+      // "already declared" on the artifact's top-level let/const. The page loads a fresh frame instead.
+      if (st.done) return;
+      st.done = true;
       if (st.timer !== undefined) {
         clearTimeout(st.timer);
         flush();
@@ -57,6 +64,7 @@ function boot() {
       document.open();
       document.write(self + d.html);
       document.close();
+      P.postMessage({ type: 'maiy-rendered' }, '*');
     } else if (d.type === 'data-result' && typeof d.rid === 'number' && st.waiting[d.rid]) {
       const [ok, fail] = st.waiting[d.rid];
       delete st.waiting[d.rid];

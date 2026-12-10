@@ -19,48 +19,74 @@ const REDRAW_MS = 150;
  * Runs an artifact in a sandboxed frame (scripts only, opaque origin, no network). The HTML goes in
  * by postMessage; the frame's `maiy.get/set` calls come back here and are answered for this
  * artifact only: which artifact is asking is decided by this component, never by the message.
+ *
+ * A frame draws once (its global scope survives document.open, so a second draw would fail on the
+ * artifact's top-level let/const). Each new version is drawn in a fresh frame behind the shown one,
+ * which takes its place once it has drawn, so live updates don't flash.
  */
 export function ArtifactFrame({ view, title }: { view: PanelView; title: string }) {
-  const ref = useRef<HTMLIFrameElement>(null);
-  const ready = useRef(false);
   const latest = useRef(view);
   latest.current = view;
+  const [frames, setFrames] = useState<{ n: number; shown: boolean }[]>([]);
+  const els = useRef(new Map<number, HTMLIFrameElement>());
+  const seq = useRef(0);
+  const loading = useRef<number | null>(null); // the frame being drawn, if any
+  const dirty = useRef(false); // a newer version arrived while one was being drawn
   const sentAt = useRef(0);
   const timer = useRef<number | undefined>(undefined);
 
-  const render = async () => {
+  const start = () => {
     clearTimeout(timer.current);
     timer.current = undefined;
+    if (loading.current !== null) {
+      dirty.current = true;
+      return;
+    }
+    dirty.current = false;
     sentAt.current = Date.now();
-    const v = latest.current;
-    // A saved artifact starts with what it saved last time (its localStorage lives there too).
-    let data: unknown = {};
-    if (v.id && !v.live) data = (await api.artifactData(v.id, 'all').catch(() => ({ value: {} }))).value;
-    const now = latest.current;
-    if (now.id !== v.id || now.html !== v.html || now.live !== v.live) return; // something newer arrived meanwhile
-    ref.current?.contentWindow?.postMessage({ type: 'render', html: v.html, live: v.live, data }, '*');
+    const n = ++seq.current;
+    loading.current = n;
+    setFrames((f) => [...f.filter((x) => x.shown), { n, shown: false }]);
   };
-
-  // Redraw when the html changes, at most every REDRAW_MS while it streams.
-  useEffect(() => {
-    if (!ready.current) return;
+  const schedule = () => {
     const wait = REDRAW_MS - (Date.now() - sentAt.current);
-    if (!view.live || wait <= 0) void render();
-    else if (timer.current === undefined) timer.current = window.setTimeout(render, wait);
-  }, [view.html, view.live]);
+    if (!latest.current.live || wait <= 0) start();
+    else if (timer.current === undefined) timer.current = window.setTimeout(start, wait);
+  };
+  const startRef = useRef(schedule);
+  startRef.current = schedule;
+
+  // Draw again when the html changes, at most every REDRAW_MS while it streams.
+  useEffect(schedule, [view.html, view.live]);
 
   useEffect(() => {
+    const frameOf = (src: MessageEventSource | null) => {
+      for (const [n, el] of els.current) if (el.contentWindow && el.contentWindow === src) return { n, win: el.contentWindow };
+      return null;
+    };
     const onMessage = async (e: MessageEvent) => {
-      const win = ref.current?.contentWindow;
-      if (!win || e.source !== win) return;
+      const f = frameOf(e.source);
+      if (!f) return;
       const d = e.data as { type?: string; rid?: number; op?: string; key?: string; value?: unknown };
       if (d?.type === 'maiy-ready') {
-        ready.current = true;
-        void render();
+        if (f.n !== loading.current) return;
+        const v = latest.current;
+        // A saved artifact starts with what it saved last time (its localStorage lives there too).
+        let data: unknown = {};
+        if (v.id && !v.live) data = (await api.artifactData(v.id, 'all').catch(() => ({ value: {} }))).value;
+        f.win.postMessage({ type: 'render', html: v.html, live: v.live, data }, '*');
+        if (latest.current.html !== v.html || latest.current.live !== v.live) dirty.current = true;
+        return;
+      }
+      if (d?.type === 'maiy-rendered') {
+        if (f.n !== loading.current) return;
+        loading.current = null;
+        setFrames([{ n: f.n, shown: true }]);
+        if (dirty.current) startRef.current();
         return;
       }
       if (d?.type !== 'maiy-data' || typeof d.rid !== 'number') return;
-      const reply = (r: { ok: boolean; value?: unknown; error?: string }) => win.postMessage({ type: 'data-result', rid: d.rid, ...r }, '*');
+      const reply = (r: { ok: boolean; value?: unknown; error?: string }) => f.win.postMessage({ type: 'data-result', rid: d.rid, ...r }, '*');
       const v = latest.current;
       if (!v.id || v.live) return reply({ ok: false, error: 'Saving data works once the artifact is finished.' });
       try {
@@ -77,7 +103,25 @@ export function ArtifactFrame({ view, title }: { view: PanelView; title: string 
     };
   }, []);
 
-  return <iframe ref={ref} className="artifact-frame" title={title} src="/artifact-frame" sandbox="allow-scripts allow-forms" />;
+  return (
+    <>
+      {frames.map(({ n, shown }) => (
+        <iframe
+          key={n}
+          ref={(el) => {
+            if (el) els.current.set(n, el);
+            else els.current.delete(n);
+          }}
+          className={`artifact-frame ${shown ? '' : 'drawing'}`}
+          title={title}
+          aria-hidden={!shown}
+          tabIndex={shown ? undefined : -1}
+          src="/artifact-frame"
+          sandbox="allow-scripts allow-forms"
+        />
+      ))}
+    </>
+  );
 }
 
 /** The panel beside the chat. */
